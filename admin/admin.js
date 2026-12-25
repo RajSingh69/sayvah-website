@@ -5,10 +5,12 @@ import {
   signInWithEmailAndPassword,
   signOut,
   setPersistence,
-  browserLocalPersistence
+  browserLocalPersistence,
+  connectAuthEmulator
 } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-auth.js";
 import {
   getFirestore,
+  connectFirestoreEmulator,
   collection,
   doc,
   getDoc,
@@ -18,6 +20,7 @@ import {
   orderBy,
   limit,
   updateDoc,
+  setDoc,
   deleteDoc,
   addDoc,
   serverTimestamp,
@@ -26,6 +29,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-firestore.js";
 import {
   getFunctions,
+  connectFunctionsEmulator,
   httpsCallable
 } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-functions.js";
 
@@ -43,6 +47,12 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 const functions = getFunctions(app, "europe-west2");
+// Local testing only: http://localhost:<port>/admin/?emulator=1 talks to the Firebase emulators.
+if (["localhost", "127.0.0.1"].includes(location.hostname) && new URLSearchParams(location.search).has("emulator")) {
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", 8089);
+  connectFunctionsEmulator(functions, "127.0.0.1", 5001);
+}
 const preparePermanentUserDeletion = httpsCallable(functions, "preparePermanentUserDeletion");
 const deleteUserPermanently = httpsCallable(functions, "deleteUserPermanently");
 
@@ -75,6 +85,7 @@ const navItems = [
   ["verification", "Account Verification / Submissions", "K"],
   ["chats", "Chats", "✉"],
   ["reports", "Reports & Safety", "!"],
+  ["community", "Community", "♥"],
   ["areas", "Areas", "⌖"],
   ["gurdwaras", "Gurdwaras", "⌂"],
   ["organisations", "Organisations", "◇"],
@@ -271,6 +282,7 @@ async function renderPage(page) {
     if (page === "verification") return renderVerificationModule();
     if (page === "chats") return renderChats();
     if (page === "reports") return renderReports();
+    if (page === "community") return renderCommunity();
     if (page === "areas") return renderSimpleCollection("areas");
     if (page === "gurdwaras") return renderSimpleCollection("gurdwaras");
     if (page === "organisations") return renderSimpleCollection("organisations");
@@ -296,7 +308,7 @@ async function renderDashboard() {
   const requestRows = requests.rows;
   const stats = [
     ["Total users", users.count ?? userRows.length],
-    ["Verified sevadaars", userRows.filter(isVerifiedSevadaar).length],
+    ["Verified members", userRows.filter((u) => verificationState(u) === "verified").length],
     ["Requesters", userRows.filter((u) => roleOf(u).includes("request")).length],
     ["Admins", userRows.filter((u) => u.role === "admin").length],
     ["Open requests", requestRows.filter((r) => statusGroup(r.status) === "open").length],
@@ -495,6 +507,125 @@ async function renderCommunityQuestions() {
     </section>
   `);
   bindRecordClicks(rows, "question");
+}
+
+// Community revamp records, shared with the app (seva_app community_service.dart). Rules enforce
+// admin-only writes for switches, resources, moderation status changes and other people's content.
+const COMMUNITY_FLAGS = {
+  feedEnabled: "Community feed posts", discussionsEnabled: "Discussions", areaDiscussionsEnabled: "Area discussions", activitiesEnabled: "Come Join Me",
+  eventsEnabled: "What's On events", needsEnabled: "Community needs", offersEnabled: "Seva offers",
+  chatEnabled: "Community chat", areaChatsEnabled: "Area chats"
+};
+const RESOURCE_TYPES = ["Gurdwara", "Charity", "Community group", "Facebook group", "Support service", "Other"];
+const COMMUNITY_PATH = /^(communityPosts|sevaOffers|communityRooms|communityResources|communityGroups)\//;
+// Same ids and starter set as the app (CommunityService.saveGroup / starterGroups).
+const STARTER_GROUPS = [
+  ["Fitness", "Gym, running, walking and staying active together."], ["Sports", "Football, cricket, kabaddi, badminton and more."],
+  ["Sikhi", "Gurbani, kirtan, history and learning together."], ["Technology", "Coding, gadgets, AI and tech careers."],
+  ["Careers", "Jobs, mentoring, CVs and professional networking."], ["Volunteering", "Seva projects, charities and giving back."]
+];
+const groupId = (name) => name.toLowerCase().replace(/[^a-z0-9]+/g, "-");
+
+async function renderCommunity() {
+  const [settingsSnap, postsSnap, offersSnap, resourcesSnap, reportsSnap, areas, groupsSnap] = await Promise.all([
+    getDoc(doc(db, "platform_config", "community")),
+    getDocs(query(collection(db, "communityPosts"), orderBy("createdAt", "desc"), limit(80))),
+    getDocs(query(collection(db, "sevaOffers"), orderBy("createdAt", "desc"), limit(40))),
+    getDocs(collection(db, "communityResources")),
+    getDocs(query(collection(db, COLLECTIONS.reports), where("type", "==", "community"), limit(60))).catch(() => null),
+    safeGet(COLLECTIONS.locations, ["name", "asc"], 100),
+    getDocs(collection(db, "communityGroups"))
+  ]);
+  const settings = settingsSnap.data() || {};
+  const posts = postsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const pending = posts.filter((p) => p.status === "pending");
+  const reports = (reportsSnap?.docs || []).map((d) => ({ id: d.id, ...d.data() })).filter((r) => ["open", "under review"].includes(r.status || "open"));
+  const room = state.communityRoom || "main";
+  const table = (rows) => `<div class="table-wrap"><table><tbody>${rows}</tbody></table></div>`;
+  const postRow = (p) => `<tr><td>${escapeHtml(p.title)}<br><span class="muted">${escapeHtml(p.kind)} · ${escapeHtml(p.scope === "area" ? p.locationName : "All")}${p.official ? " · SayVah update" : ""}${p.groupName ? ` · ${escapeHtml(p.groupName)}` : ""}</span></td><td>${escapeHtml(p.authorName || p.authorId)}</td><td>${statusPill(p.status)}</td><td>${formatDate(p.createdAt)}</td>
+    <td><div class="action-row">${p.status !== "published" ? `<button class="soft-button" data-post-status="published" data-id="${escapeAttr(p.id)}">Publish</button>` : ""}${p.status !== "hidden" ? `<button class="soft-button" data-post-status="hidden" data-id="${escapeAttr(p.id)}">Hide</button>` : ""}<a class="soft-button" href="/community/#post/${encodeURIComponent(p.id)}" target="_blank" rel="noopener">View</a></div></td></tr>`;
+  setContent(`
+    <section class="panel">
+      <div class="panel-head"><h2>Feature switches</h2><span class="muted">platform_config/community, used by the app and website</span></div>
+      <div class="action-row">${Object.entries(COMMUNITY_FLAGS).map(([key, label]) => `<label class="soft-button"><input type="checkbox" data-flag="${key}" ${settings[key] !== false ? "checked" : ""}> ${escapeHtml(label)}</label>`).join("")}</div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Events waiting for approval</h2><span class="status ${pending.length ? "orange" : "green"}">${pending.length}</span></div>
+      ${pending.length ? table(pending.map(postRow).join("")) : `<div class="empty">Nothing waiting.</div>`}
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Reported community content</h2><span class="muted">Resolve or dismiss the report in Reports & Safety</span></div>
+      ${reports.length ? table(reports.map((r) => `<tr><td>${escapeHtml(r.reason || "")}<br><span class="muted">${escapeHtml(r.details || "")}</span></td><td>${escapeHtml(r.contentPath || "")}</td><td>${formatDate(r.createdAt)}</td><td>${COMMUNITY_PATH.test(r.contentPath || "") ? `<button class="danger-button" data-remove-path="${escapeAttr(r.contentPath)}">Remove content</button>` : ""}</td></tr>`).join("")) : `<div class="empty">No open community reports.</div>`}
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Post a SayVah update</h2><span class="muted">Shown in the public feed with a SayVah update badge</span></div>
+      <form id="announce-form" class="stack-form"><input name="title" required maxlength="120" placeholder="Title"><textarea name="body" rows="3" maxlength="4000" placeholder="Message"></textarea><button class="primary-button" type="submit">Publish update</button></form>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Recent posts</h2><span class="muted">Discussions, activities, events and needs</span></div>
+      ${posts.length ? table(posts.map(postRow).join("")) : `<div class="empty">No posts yet.</div>`}
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Seva offers</h2></div>
+      ${offersSnap.size ? table(offersSnap.docs.map((d) => { const o = d.data(); return `<tr><td>${escapeHtml(o.title)}<br><span class="muted">${escapeHtml(o.category)} · ${escapeHtml(o.locationName)}</span></td><td>${escapeHtml(o.ownerName)}</td><td>${statusPill(o.status)}</td><td>${o.status !== "hidden" ? `<button class="soft-button" data-offer-status="hidden" data-id="${escapeAttr(d.id)}">Hide</button>` : `<button class="soft-button" data-offer-status="active" data-id="${escapeAttr(d.id)}">Restore</button>`}</td></tr>`; }).join("")) : `<div class="empty">No offers yet.</div>`}
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Community chat</h2><select id="room-select"><option value="main">Main SayVah chat</option>${areas.rows.map((a) => `<option value="area_${escapeAttr(a.id)}" ${room === `area_${a.id}` ? "selected" : ""}>${escapeHtml(a.name || a.id)}</option>`).join("")}</select></div>
+      <div id="room-messages" class="empty">Loading messages...</div>
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Resources directory</h2><span class="muted">Public on the app and website</span></div>
+      <form id="resource-form" class="stack-form"><input name="name" required maxlength="120" placeholder="Name"><select name="type">${RESOURCE_TYPES.map((t) => option(t, "")).join("")}</select><input name="url" type="url" pattern="https://.*" placeholder="https:// link"><input name="area" placeholder="Area name (blank means everywhere)"><textarea name="description" rows="2" maxlength="600" placeholder="Short description"></textarea><button class="primary-button" type="submit">Add resource</button></form>
+      ${resourcesSnap.size ? table(resourcesSnap.docs.map((d) => { const r = d.data(); return `<tr><td>${escapeHtml(r.name)}<br><span class="muted">${escapeHtml(r.type || "")} · ${escapeHtml(r.area || "Everywhere")}</span></td><td>${escapeHtml(r.url || "")}</td><td><button class="danger-button" data-remove-path="communityResources/${escapeAttr(d.id)}">Delete</button></td></tr>`; }).join("")) : `<div class="empty">No resources yet.</div>`}
+    </section>
+    <section class="panel">
+      <div class="panel-head"><h2>Interest groups</h2>${groupsSnap.size ? "" : `<button class="soft-button" id="starter-groups" type="button">Add starter groups</button>`}</div>
+      <form id="group-form" class="stack-form"><input name="name" required maxlength="60" placeholder="Group name"><input name="description" maxlength="300" placeholder="Short description"><button class="primary-button" type="submit">Save group</button></form>
+      ${groupsSnap.size ? table(groupsSnap.docs.map((d) => `<tr><td>${escapeHtml(d.data().name || d.id)}</td><td>${escapeHtml(d.data().description || "")}</td><td><button class="danger-button" data-remove-path="communityGroups/${escapeAttr(d.id)}">Delete</button></td></tr>`).join("")) : `<div class="empty">No groups yet.</div>`}
+    </section>
+  `);
+  const refresh = () => { state.cache.clear(); renderCommunity(); };
+  const run = async (fn) => { try { await fn(); refresh(); } catch (error) { alert(error?.code || error?.message || "Action failed"); } };
+  const bindRemove = (scope) => scope.querySelectorAll("[data-remove-path]").forEach((b) => b.addEventListener("click", () => {
+    const path = b.dataset.removePath;
+    if (!COMMUNITY_PATH.test(path) || !confirm(`Permanently delete ${path}?`)) return;
+    run(() => deleteDoc(doc(db, path)));
+  }));
+  el.content.querySelectorAll("[data-flag]").forEach((box) => box.addEventListener("change", () => run(() => setDoc(doc(db, "platform_config", "community"), { [box.dataset.flag]: box.checked, updatedAt: serverTimestamp() }, { merge: true }))));
+  el.content.querySelectorAll("[data-post-status]").forEach((b) => b.addEventListener("click", () => run(() => updateDoc(doc(db, "communityPosts", b.dataset.id), { status: b.dataset.postStatus, updatedAt: serverTimestamp() }))));
+  el.content.querySelectorAll("[data-offer-status]").forEach((b) => b.addEventListener("click", () => run(() => updateDoc(doc(db, "sevaOffers", b.dataset.id), { status: b.dataset.offerStatus, updatedAt: serverTimestamp() }))));
+  bindRemove(el.content);
+  document.getElementById("announce-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = new FormData(e.currentTarget);
+    run(() => addDoc(collection(db, "communityPosts"), {
+      kind: "post", title: String(f.get("title")).trim(), body: String(f.get("body") || "").trim(), scope: "all",
+      authorId: state.user.uid, authorName: "SayVah team", status: "published", official: true,
+      commentCount: 0, interestCount: 0, createdAt: serverTimestamp()
+    }));
+  });
+  document.getElementById("resource-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = new FormData(e.currentTarget);
+    run(() => addDoc(collection(db, "communityResources"), {
+      name: String(f.get("name")).trim(), type: f.get("type"), url: String(f.get("url") || "").trim(),
+      area: String(f.get("area") || "").trim(), description: String(f.get("description") || "").trim(), updatedAt: serverTimestamp()
+    }));
+  });
+  const saveGroup = (name, description) => setDoc(doc(db, "communityGroups", groupId(name)), { name, description, updatedAt: serverTimestamp() }, { merge: true });
+  document.getElementById("starter-groups")?.addEventListener("click", () => run(() => Promise.all(STARTER_GROUPS.map(([n, d]) => saveGroup(n, d)))));
+  document.getElementById("group-form").addEventListener("submit", (e) => {
+    e.preventDefault();
+    const f = new FormData(e.currentTarget);
+    run(() => saveGroup(String(f.get("name")).trim(), String(f.get("description") || "").trim()));
+  });
+  document.getElementById("room-select").addEventListener("change", (e) => { state.communityRoom = e.target.value; renderCommunity(); });
+  const msgs = await getDocs(query(collection(db, `communityRooms/${room}/messages`), orderBy("createdAt", "desc"), limit(50))).catch(() => null);
+  const box = document.getElementById("room-messages");
+  if (!box) return;
+  box.className = "";
+  box.innerHTML = msgs?.size ? table(msgs.docs.map((d) => { const m = d.data(); return `<tr><td>${escapeHtml(m.authorName)}</td><td>${escapeHtml(m.text)}</td><td>${formatDate(m.createdAt)}</td><td><button class="danger-button" data-remove-path="communityRooms/${escapeAttr(room)}/messages/${escapeAttr(d.id)}">Delete</button></td></tr>`; }).join("")) : `<div class="empty">No messages.</div>`;
+  bindRemove(box);
 }
 
 async function renderSystem() {
@@ -717,6 +848,19 @@ async function openDetail(type, row) {
   el.detailModal.hidden = false;
   bindActions(type, row);
   if (type === "chat") await appendChatMessages(row.id, row);
+  if (type === "user") await loadReviewPhone(row);
+}
+// The phone number is private: users/{uid}/private/contact, or the old public field on early accounts.
+async function loadReviewPhone(row) {
+  const box = document.getElementById("review-phone");
+  if (!box) return;
+  let phone = "";
+  try { phone = String((await getDoc(doc(db, COLLECTIONS.users, row.id, "private", "contact"))).data()?.phone || row.phone || "").trim(); }
+  catch (error) { console.error("Unable to load the member's phone number.", error); box.textContent = "The phone number couldn't be loaded. Close this and try again."; return; }
+  if (!box.isConnected) return;
+  box.innerHTML = phone ? `<a href="tel:${escapeAttr(phone.replace(/[^\d+]/g, ""))}">${escapeHtml(phone)}</a>` : "No phone number saved. Request changes and ask them to add one.";
+  const tick = document.getElementById("phone-confirmed");
+  if (tick) tick.disabled = !phone;
 }
 function closeModal() { el.detailModal.hidden = true; }
 function actionButtons(type, row) {
@@ -745,7 +889,7 @@ function requestActions(row) {
   return `<div class="panel"><h2>Request management</h2>${detailSection("Request action summary", { Title: requestTitle(row), Requester: requesterLabel(row), RequestId: row.id, CurrentStatus: row.status || "open", Helper: nameOrId(row.helperName || row.helperId || row.sevadaarId), Chat: row.chatId || row.chatID || row.conversationId || "Not linked" })}<div id="action-message" class="form-message" aria-live="polite"></div><div class="action-row"><button class="warning-button" data-action="close-request" ${closed ? "disabled" : ""}>CLOSE SEVA</button></div></div><div class="panel danger-zone admin-danger"><h2>Danger zone</h2><div class="danger-control"><div><strong>Permanent deletion</strong><p class="muted">Permanent deletion is unavailable because this request may have linked platform records.</p></div><button class="danger-button" type="button" disabled>DELETE PERMANENTLY</button></div></div>`;
 }
 function verificationDecisionPanel(row, verified) {
-  return `<div class="panel verification-decision"><h2>Verification decision</h2><div id="action-message" class="form-message" aria-live="polite"></div><div class="field"><label for="review-message">Admin decision / review message</label><textarea id="review-message">${escapeHtml(row.verificationReviewMessage || "")}</textarea><small class="muted">Required when requesting changes. Approval notes are recorded in the admin audit log.</small></div><div class="action-row decision-actions"><button class="success-button" data-action="approve-verification" ${verified ? "disabled" : ""}>APPROVE ACCOUNT</button><button class="warning-button" data-action="deny-verification">REQUEST CHANGES</button></div></div>`;
+  return `<div class="panel verification-decision"><h2>Verification decision</h2><div id="action-message" class="form-message" aria-live="polite"></div><div class="field"><label for="review-message">Admin decision / review message</label><textarea id="review-message">${escapeHtml(row.verificationReviewMessage || "")}</textarea><small class="muted">Required when requesting changes. Approval notes are recorded in the admin audit log.</small></div>${verified ? "" : `<div class="field"><strong>Phone number</strong><p id="review-phone">Loading...</p><label><input type="checkbox" id="phone-confirmed" disabled /> I rang this number and the member answered</label><small class="muted">Approval opens in-person Seva. It is not an identity or background check.</small></div>`}<div class="action-row decision-actions"><button class="success-button" data-action="approve-verification" ${verified ? "disabled" : ""}>APPROVE ACCOUNT</button><button class="warning-button" data-action="deny-verification">REQUEST CHANGES</button></div></div>`;
 }
 function bindActions(type, row) {
   document.querySelectorAll("[data-action]").forEach((button) => button.addEventListener("click", () => confirmAction(button.dataset.action, type, row, button.dataset.field || "")));
@@ -754,6 +898,10 @@ function confirmAction(action, type, row, field = "") {
   const reviewMessage = document.getElementById("review-message")?.value?.trim() || "";
   if ((action === "deny-verification" || action === "revoke-verification") && !reviewMessage) {
     showActionMessage("Please provide an admin decision message before continuing.");
+    return;
+  }
+  if (action === "approve-verification" && !document.getElementById("phone-confirmed")?.checked) {
+    showActionMessage("Ring the member and tick the phone confirmation before approving.");
     return;
   }
   const labels = {
@@ -880,7 +1028,7 @@ async function runAction(action, type, row, field = "") {
   const refs = { user: COLLECTIONS.users, request: COLLECTIONS.requests, area: COLLECTIONS.locations, report: COLLECTIONS.reports, signup: COLLECTIONS.launchSignups, question: COLLECTIONS.communityQuestions };
   const updates = {
     "toggle-area": { active: row.active === false },
-    "approve-verification": { isVerified: true, verificationStatus: "verified", verificationReviewedAt: serverTimestamp(), verificationReviewedBy: state.user.uid, verificationReviewMessage: "" },
+    "approve-verification": { isVerified: true, verificationStatus: "verified", verificationReviewedAt: serverTimestamp(), verificationReviewedBy: state.user.uid, verificationReviewMessage: null, verifiedAt: serverTimestamp(), verifiedBy: state.user.uid, phoneConfirmedAt: serverTimestamp(), phoneConfirmedBy: state.user.uid, updatedAt: serverTimestamp() },
     "deny-verification": { isVerified: false, verificationStatus: "changes_requested", verificationReviewMessage: reviewMessage, verificationReviewedAt: serverTimestamp(), verificationReviewedBy: state.user.uid },
     "revoke-verification": { isVerified: false, verificationStatus: "changes_requested", verificationReviewMessage: reviewMessage, verificationReviewedAt: serverTimestamp(), verificationReviewedBy: state.user.uid },
     "toggle-hidden": { isHiddenFromCommunity: !isHidden(row), updatedAt: serverTimestamp() },
@@ -1042,7 +1190,7 @@ function userDetailSections(u) {
     + detailSection("Profile", { Name: displayName(u), Email: u.email || "Not recorded", UID: u.id, Role: roleLabel(u), Area: areaOf(u), LocationId: u.locationId || "Not recorded", LinkedIn: linkedIn ? "Provided" : "Not provided", Joined: formatDate(u.createdAt) })
     + profileEditPanel(u)
     + `<section class="panel"><h2>LinkedIn</h2>${linkedIn ? `<a class="soft-button evidence-link" href="${escapeAttr(linkedIn)}" target="_blank" rel="noopener noreferrer">Open LinkedIn</a>` : `<div class="empty">Not provided</div>`}</section>`
-    + detailSection("Verification", { isVerified: String(u.isVerified ?? "Not recorded"), verificationStatus: verificationLabel(u), verificationRequestedAt: formatDate(u.verificationRequestedAt), verificationReviewedAt: formatDate(u.verificationReviewedAt), verificationReviewedBy: u.verificationReviewedBy || "Not recorded", verificationReviewMessage: u.verificationReviewMessage || "Not recorded" })
+    + detailSection("Verification", { isVerified: String(u.isVerified ?? "Not recorded"), verificationStatus: verificationLabel(u), verificationRequestedAt: formatDate(u.verificationRequestedAt), verificationReviewedAt: formatDate(u.verificationReviewedAt), verificationReviewedBy: u.verificationReviewedBy || "Not recorded", verificationReviewMessage: u.verificationReviewMessage || "Not recorded", PhoneConfirmed: formatDate(u.phoneConfirmedAt), Said18OrOver: formatDate(u.adultConfirmedAt), GuidelinesAccepted: formatDate(u.communityRulesAcceptedAt) })
     + profileChecklist(u)
     + detailSection("Activity", { Joined: formatDate(u.createdAt), LastUpdated: formatDate(u.updatedAt), LastVerificationSubmission: formatDate(u.verificationRequestedAt) })
     + `<section class="panel"><h2>ID / verification evidence</h2>${evidence.length ? evidence.map((item) => `<article class="record-card"><h3>${escapeHtml(item.key)}</h3><a class="soft-button" href="${escapeAttr(item.value)}" target="_blank" rel="noopener noreferrer">Open evidence</a></article>`).join("") : `<div class="empty">No ID verification document is currently stored for this user.</div>`}</section>`
@@ -1097,7 +1245,6 @@ function isSevadaar(u) { const role = roleOf(u); return role.includes("sevadaar"
 function isRequester(u) { const role = roleOf(u); return role.includes("requester") || role.includes("support") || role.includes("both") || u.isRequester === true || u.canRequest === true; }
 function isBothRole(u) { return roleOf(u).includes("both") || (isSevadaar(u) && isRequester(u)); }
 function roleGroup(u) { if (u.role === "admin") return "admin"; if (isBothRole(u)) return "both"; if (isSevadaar(u)) return "sevadaar"; if (isRequester(u)) return "requester"; return roleOf(u) || "user"; }
-function isVerifiedSevadaar(u) { return isSevadaar(u) && verificationState(u) === "verified"; }
 function verificationState(u) {
   const raw = String(u.verificationStatus || "").toLowerCase();
   if (u.isVerified === true || raw === "verified") return "verified";
@@ -1126,8 +1273,7 @@ function profileChecklist(u) {
   const items = [
     ["fullName", "Full Name", displayName(u), hasName(u)],
     ["profilePicture", "Profile Picture", profileImageUrl(u) ? "Image provided" : "Not recorded", Boolean(profileImageUrl(u))],
-    ["area", "Area", areaOf(u), hasArea(u)],
-    ["role", "Role", roleLabel(u), hasRole(u)]
+    ["area", "Area", areaOf(u), hasArea(u)]
   ];
   return `<section class="panel profile-check-panel"><h2>Profile completion review</h2><div class="profile-check-list">${items.map(([key, label, value, ok]) => {
     const decision = checks[key] || "unreviewed";
@@ -1135,15 +1281,10 @@ function profileChecklist(u) {
   }).join("")}</div><p class="muted action-note">Field decisions are stored as admin-only verificationChecks metadata and do not overwrite profile data.</p></section>`;
 }
 function profileEditPanel(u) {
-  const roleControl = u.role === "admin"
-    ? `<div class="field"><label>Role</label><div class="empty">Admin role is protected and cannot be changed here.</div></div>`
-    : `<div class="field"><label for="edit-role">Role</label><select id="edit-role">${["requester","sevadaar","both"].map((role) => option(role, roleGroup(u))).join("")}</select></div>`;
-  return `<section class="panel profile-edit-panel"><h2>Edit user profile</h2><p class="muted">Safe Firestore profile fields only. Email, password, auth credentials, FCM tokens and admin role assignment are not editable here.</p><div class="profile-edit-grid"><div class="field"><label for="edit-fullName">Full name</label><input id="edit-fullName" value="${escapeAttr(u.fullName || u.name || u.displayName || "")}" /></div><div class="field"><label for="edit-area">Area</label><input id="edit-area" value="${escapeAttr(areaOf(u) === "Not recorded" ? "" : areaOf(u))}" /></div>${roleControl}<div class="field"><label for="edit-linkedinUrl">LinkedIn</label><input id="edit-linkedinUrl" value="${escapeAttr(u.linkedinUrl || "")}" /></div></div><div class="action-row"><button class="warning-button" data-action="save-profile">SAVE PROFILE CHANGES</button></div></section>`;
+  return `<section class="panel profile-edit-panel"><h2>Edit user profile</h2><p class="muted">Safe Firestore profile fields only. Email, password, auth credentials, FCM tokens and admin role assignment are not editable here.</p><div class="profile-edit-grid"><div class="field"><label for="edit-fullName">Full name</label><input id="edit-fullName" value="${escapeAttr(u.fullName || u.name || u.displayName || "")}" /></div><div class="field"><label for="edit-area">Area</label><input id="edit-area" value="${escapeAttr(areaOf(u) === "Not recorded" ? "" : areaOf(u))}" /></div><div class="field"><label for="edit-linkedinUrl">LinkedIn</label><input id="edit-linkedinUrl" value="${escapeAttr(u.linkedinUrl || "")}" /></div></div><div class="action-row"><button class="warning-button" data-action="save-profile">SAVE PROFILE CHANGES</button></div></section>`;
 }
 function profileEditUpdates(row) {
   const safeFields = { fullName: document.getElementById("edit-fullName")?.value?.trim() || "", area: document.getElementById("edit-area")?.value?.trim() || "", linkedinUrl: document.getElementById("edit-linkedinUrl")?.value?.trim() || "" };
-  const roleInput = document.getElementById("edit-role");
-  if (roleInput) safeFields.role = roleInput.value;
   const updates = { updatedAt: serverTimestamp(), profileUpdatedAt: serverTimestamp(), profileUpdatedBy: state.user.uid };
   Object.entries(safeFields).forEach(([key, value]) => { if ((row[key] || "") !== value) updates[key] = value; });
   return updates;
@@ -1168,13 +1309,12 @@ function confirmationCopy(action, type, row, label, destructive) {
   if (action === "save-profile") return `Save safe profile edits for ${displayName(row)} (${row.id})? This will preserve auth credentials and write an admin audit log.`;
   if (action === "toggle-banned") return `${isBanned(row) ? "Unban" : "Ban"} this user? User: ${displayName(row)} (${row.id}). This will create an admin audit log.`;
   if (action === "revoke-verification") return `Revoke verification for ${displayName(row)} (${row.id})? The admin decision message will be sent as verificationReviewMessage.`;
-  if (action === "approve-verification") return "Approve this SayVah account? Approval notes stay in the audit log and verificationReviewMessage will be cleared.";
+  if (action === "approve-verification") return "Approve this member for in-person Seva and record their phone number as confirmed? Approval notes stay in the audit log and verificationReviewMessage will be cleared.";
   return `Please confirm you want to ${label}: ${detailTitle(type, row)} (${row.id}). This ${destructive ? "cannot be undone and" : ""} will create an admin audit log.`;
 }
-function profileComplete(u) { return Boolean((u.isProfileComplete ?? u.profileComplete) || (hasName(u) && profileImageUrl(u) && hasArea(u) && hasRole(u))); }
+function profileComplete(u) { return Boolean((u.isProfileComplete ?? u.profileComplete) || (hasName(u) && profileImageUrl(u) && hasArea(u))); }
 function hasName(u) { return Boolean(displayName(u) && displayName(u) !== "Unknown user"); }
 function hasArea(u) { return Boolean(areaOf(u) && areaOf(u) !== "Not recorded"); }
-function hasRole(u) { return Boolean(roleLabel(u) && roleLabel(u) !== "Not recorded"); }
 function roleLabel(u) { return list(u.roles) !== "Not recorded" ? list(u.roles) : (u.role || u.communityRole || u.userType || u.accountType || (u.isSevadaar && u.isRequester ? "both" : u.isSevadaar ? "sevadaar" : u.isRequester ? "requester" : "Not recorded")); }
 function profileImageUrl(u) { return u.photoUrl || u.photoURL || u.profileImageUrl || u.profilePhotoUrl || u.imageUrl || u.avatarUrl || ""; }
 function isBanned(u) { return Boolean(u.isBanned || u.banned); }

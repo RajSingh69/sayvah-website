@@ -3,6 +3,9 @@ import {
   getFirestore,
   collection,
   onSnapshot,
+  query,
+  where,
+  limit,
   addDoc,
   serverTimestamp
 } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-firestore.js";
@@ -100,6 +103,33 @@ function setLaunchStatus(message, type) {
   if (type) launchStatus.classList.add(type);
 }
 
+
+// Latest public community posts (published only; the rules allow reading these without an account).
+const communityLatest = document.getElementById("community-latest");
+const KIND_LABELS = { post: "Community feed", discussion: "Discussion", activity: "Come Join Me", event: "What's On", need: "Community need" };
+if (communityLatest) {
+  const quiet = `<p>See the latest posts, events and activities on the community page.</p>`;
+  const fallback = setTimeout(() => { communityLatest.innerHTML = quiet; }, 8000);
+  onSnapshot(
+    query(collection(db, "communityPosts"), where("status", "==", "published"), limit(30)),
+    (snapshot) => {
+      clearTimeout(fallback);
+      const posts = snapshot.docs
+        .map((doc) => ({ id: doc.id, ...doc.data() }))
+        .sort((a, b) => (b.createdAt?.toMillis?.() ?? 0) - (a.createdAt?.toMillis?.() ?? 0))
+        .slice(0, 3);
+      communityLatest.innerHTML = posts.length
+        ? posts.map((post) => `
+            <a href="/community/#post/${encodeURIComponent(post.id)}">
+              <small>${escapeHtml(post.official === true ? "SayVah update" : KIND_LABELS[post.kind] || "Post")}</small>
+              <b>${escapeHtml(post.title)}</b>
+              <span>${escapeHtml(post.scope === "area" ? post.locationName : "All of SayVah")}</span>
+            </a>`).join("")
+        : `<p>Nothing posted yet. Be the first to start a conversation.</p>`;
+    },
+    () => { clearTimeout(fallback); communityLatest.innerHTML = quiet; }
+  );
+}
 
 if (locationsList) {
   // Same rule as the app's AreaService.isSelectableArea: older area records use

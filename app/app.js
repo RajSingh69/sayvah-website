@@ -4,6 +4,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-app.js";
 import {
   getAuth, onAuthStateChanged, signInWithEmailAndPassword, sendPasswordResetEmail,
+  createUserWithEmailAndPassword, sendEmailVerification,
   signOut, setPersistence, browserLocalPersistence, connectAuthEmulator
 } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-auth.js";
 import {
@@ -13,6 +14,7 @@ import {
 import {
   getStorage, connectStorageEmulator, ref as storageRef, uploadBytes, getDownloadURL
 } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-storage.js";
+import { ensureCommunityMember, isCommunityMember, isRestricted, NOT_A_BACKGROUND_CHECK } from "./membership.js";
 
 const firebaseConfig = {
   apiKey: "AIzaSyC2gzxxVo1WEHr8_BynpuyvxVry0WwqV7Q",
@@ -38,7 +40,6 @@ if (USING_EMULATORS) {
   connectStorageEmulator(storage, "127.0.0.1", 9199);
 }
 
-const PC_APP_URL = "https://seva-app-b6a18.web.app";
 const APP_STORE_URL = "https://apps.apple.com/gb/app/id6772755865";
 const PLAY_STORE_URL = "https://play.google.com/store/apps/details?id=com.sayvah.app&hl=en_GB";
 const REQUEST_TAGS = ["Lifting", "Construction", "Gardening", "Cleaning", "Tech Help", "Elderly Support", "Tutoring", "Food Seva", "Weekend", "Urgent"];
@@ -74,34 +75,11 @@ function pickFirstBool(data, keys) {
   }
   return null;
 }
-function normalizeRole(value) {
-  return value.trim().toLowerCase().replaceAll("_", "").replaceAll("-", "").replaceAll(" ", "").replaceAll("&", "and");
-}
-function normalizedRoles(data) {
-  const values = [
-    pickFirstString(data, ["role"]),
-    pickFirstString(data, ["userType", "accountType", "memberType"]),
-    pickFirstString(data, ["sevaRole", "communityRole", "profileRole"])
-  ];
-  for (const key of ["roles", "userRoles", "accountRoles"]) {
-    if (Array.isArray(data?.[key])) values.push(...data[key].map(String));
-  }
-  return new Set(values.flatMap(v => v.split(/[,/|&+]/)).map(normalizeRole).filter(Boolean));
-}
-const REQUEST_ROLES = ["requester", "seeker", "sevarequester", "both", "requesterandsevadaar", "requesterhelper", "requestersevadaar"];
-const HELP_ROLES = ["sevadaar", "helper", "volunteer", "sewadar", "both", "requesterandsevadaar", "requesterhelper", "requestersevadaar"];
-function roleAllowsRequesting(d) {
-  return [...normalizedRoles(d)].some(r => REQUEST_ROLES.includes(r)) || d?.isRequester === true || d?.canRequest === true || d?.canRequestSeva === true;
-}
-function roleAllowsHelping(d) {
-  return [...normalizedRoles(d)].some(r => HELP_ROLES.includes(r)) || d?.isSevadaar === true || d?.isHelper === true || d?.canHelp === true || d?.canProvideSeva === true;
-}
 function missingRequirements(d) {
   const missing = [];
   if (!pickFirstString(d, ["fullName", "name", "displayName"])) missing.push("your full name");
   if (!pickFirstString(d, ["photoUrl", "profileImageUrl", "imageUrl"])) missing.push("a profile picture");
   if (!pickFirstString(d, ["area", "location", "locationName", "locationId"])) missing.push("your area");
-  if (normalizedRoles(d).size === 0) missing.push("your account role");
   return missing;
 }
 function isVerified(d) { return pickFirstBool(d, ["isVerified", "verified"]) === true; }
@@ -110,8 +88,21 @@ function isActiveMember(d) {
     isVerified(d) && d?.isBanned !== true && d?.banned !== true && d?.isHiddenFromCommunity !== true &&
     d?.hidden !== true && pickFirstBool(d, ["isActive", "active"]) !== false;
 }
-const canRequestSeva = d => isActiveMember(d) && roleAllowsRequesting(d);
-const canProvideSeva = d => isActiveMember(d) && roleAllowsHelping(d);
+const isOnline = serviceType => serviceType === "Online";
+// Same test as canTakePartIn in firestore.rules: online Seva is open to Community Members, the rest needs a Verified Member.
+const canTakePartIn = (serviceType, d) => isActiveMember(d) || (isOnline(serviceType) && isCommunityMember(auth.currentUser, d));
+// Mirrors MemberStatusService.isListedMember in the app.
+function isListedMember(d) {
+  return isActiveMember(d) || (Boolean(pickFirstString(d, ["fullName", "name", "displayName"])) && Boolean(d?.adultConfirmedAt) &&
+    Boolean(d?.communityRulesAcceptedAt) && pickFirstBool(d, ["isApproved", "approved"]) !== false && !isRestricted(d) &&
+    d?.isHiddenFromCommunity !== true && d?.hidden !== true && pickFirstBool(d, ["isActive", "active"]) !== false);
+}
+// Verified accounts carry on as they are; everyone else finishes joining first.
+async function ensureJoined() {
+  if (isActiveMember(state.profile) || isCommunityMember(auth.currentUser, state.profile)) return true;
+  return Boolean(await ensureCommunityMember({ auth, db, toast }));
+}
+function phoneLooksRight(phone) { const digits = String(phone || "").replace(/\D/g, "").length; return digits >= 10 && digits <= 15; }
 
 function toDate(value) {
   if (!value) return null;
@@ -180,7 +171,7 @@ async function userName(uid) {
 function icon(id) { return `<svg class="icon" aria-hidden="true"><use href="#i-${id}"/></svg>`; }
 function friendlyError(error) {
   const code = error?.code || "";
-  if (code.includes("permission-denied")) return "SayVah didn't allow that. Your account may need to finish verification first.";
+  if (code.includes("permission-denied")) return "SayVah didn't allow that. You may need to finish joining, or be a Verified Member for in-person Seva.";
   if (code.includes("unavailable") || code.includes("network")) return "You seem to be offline. Check your connection and try again.";
   return error?.message?.replace(/^Error:\s*/, "") || "Something went wrong. Please try again.";
 }
@@ -203,7 +194,10 @@ function listen(q, onData, onError) {
 
 setPersistence(auth, browserLocalPersistence).catch(() => {});
 
-onAuthStateChanged(auth, user => {
+let joining = false; // Sign-up saves the profile before the signed-in view opens.
+onAuthStateChanged(auth, user => { if (!joining) enter(user); });
+
+function enter(user) {
   state.profileUnsub?.(); state.blockedUnsub?.();
   state.user = user; state.profile = null; state.blocked = new Set();
   clearView();
@@ -211,12 +205,12 @@ onAuthStateChanged(auth, user => {
   state.profileUnsub = onSnapshot(doc(db, "users", user.uid), snap => {
     const first = state.profile === null;
     state.profile = snap.data() || {};
-    if (first) { renderShell(); route(); } else { renderSidebarProfile(); renderStatusPanel(); }
+    if (first) { renderShell(); route(); } else { renderSidebarProfile(); renderJoinBanner(); renderStatusPanel(); }
   }, err => { console.error(err); state.profile = {}; renderShell(); route(); });
   state.blockedUnsub = onSnapshot(collection(db, "users", user.uid, "blockedUsers"), snap => {
     state.blocked = new Set(snap.docs.map(d => d.id));
   }, () => {});
-});
+}
 
 function renderSignIn() {
   document.title = "Sign in | SayVah";
@@ -237,15 +231,16 @@ function renderSignIn() {
       </section>
       <section class="signin-new">
         <h2>New to SayVah?</h2>
-        <p>Create your account in the app first. It asks for your photo and area so your local admin can verify you. Then sign in here.</p>
+        <p>Joining takes a minute: your name, email and a password. You can look around first without an account.</p>
         <div class="row">
-          <a class="btn btn-surface" href="${APP_STORE_URL}" target="_blank" rel="noopener noreferrer">App Store</a>
-          <a class="btn btn-surface" href="${PLAY_STORE_URL}" target="_blank" rel="noopener noreferrer">Google Play</a>
-          <a class="btn btn-line" href="${PC_APP_URL}">Sign up on a computer</a>
+          <button class="btn btn-gold" type="button" id="si-join">Create an account</button>
+          <a class="btn btn-surface" href="/community/">Browse the community</a>
         </div>
+        <p class="small">Prefer your phone? Get the app on the <a href="${APP_STORE_URL}" target="_blank" rel="noopener noreferrer">App Store</a> or <a href="${PLAY_STORE_URL}" target="_blank" rel="noopener noreferrer">Google Play</a>.</p>
       </section>
       <a class="signin-home" href="/">${icon("back")} Back to sayvah.co.uk</a>
     </main>`;
+  document.getElementById("si-join").addEventListener("click", renderSignUp);
   const form = document.getElementById("signin-form");
   const msg = document.getElementById("si-msg");
   const submit = document.getElementById("si-submit");
@@ -275,6 +270,71 @@ function renderSignIn() {
   });
 }
 
+// Mirrors SignUpPage in the app: no role, photo, area or phone needed to join.
+function renderSignUp() {
+  document.title = "Join | SayVah";
+  root.innerHTML = `
+    <main class="signin">
+      <a class="signin-brand" href="/"><span class="mark" aria-hidden="true">ੴ</span><span>SayVah</span></a>
+      <section class="signin-card" aria-labelledby="join-title">
+        <h1 id="join-title">Join SayVah</h1>
+        <p>Give and receive Seva online, post, join groups and make friends. You can get verified later if you want to do Seva in person.</p>
+        <form id="join-form" novalidate>
+          <label class="field"><span>Full name</span><input name="fullName" maxlength="100" autocomplete="name" required /></label>
+          <label class="field"><span>Email address</span><input name="email" type="email" autocomplete="email" required /></label>
+          <label class="field"><span>Password <small class="muted">(at least 6 characters)</small></span><input name="password" type="password" autocomplete="new-password" minlength="6" required /></label>
+          <label class="check"><input type="checkbox" name="adult" /><span>I am 18 or over</span></label>
+          <label class="check"><input type="checkbox" name="terms" /><span>I agree to the <a href="/terms/" target="_blank">Terms</a>, <a href="/privacy/" target="_blank">Privacy Policy</a> and <a href="/safety/code-of-conduct/" target="_blank">community guidelines</a></span></label>
+          <p class="form-msg" id="join-msg" role="alert"></p>
+          <button class="btn btn-gold btn-block" type="submit" id="join-submit">Create account</button>
+          <button class="link-button" type="button" id="join-back">I already have an account</button>
+        </form>
+      </section>
+      <a class="signin-home" href="/">${icon("back")} Back to sayvah.co.uk</a>
+    </main>`;
+  document.getElementById("join-back").addEventListener("click", renderSignIn);
+  document.getElementById("join-form").addEventListener("submit", signUp);
+}
+
+async function signUp(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const msg = document.getElementById("join-msg");
+  const button = document.getElementById("join-submit");
+  const fullName = form.fullName.value.trim(), email = form.email.value.trim();
+  const password = form.password.value.trim(); // The app trims it too.
+  msg.textContent = !fullName || !email || !password ? "Please add your name, email and a password."
+    : password.length < 6 ? "Password must be at least 6 characters."
+    : !form.adult.checked || !form.terms.checked ? "Please tick both boxes to continue." : "";
+  if (msg.textContent) return;
+  button.disabled = true; button.textContent = "Creating your account…";
+  joining = true;
+  try {
+    // If an earlier try made the login but couldn't save the profile, carry on with it.
+    let user = auth.currentUser;
+    if (user?.email?.toLowerCase() !== email.toLowerCase()) user = (await createUserWithEmailAndPassword(auth, email, password)).user;
+    await setDoc(doc(db, "users", user.uid), {
+      uid: user.uid,
+      fullName,
+      role: "both", // Everyone can give and receive Seva. Older app versions still read this field.
+      adultConfirmedAt: serverTimestamp(),
+      termsAcceptedAt: serverTimestamp(),
+      createdAt: serverTimestamp()
+    }, { merge: true });
+    try { await touchTrustProfile(user); } catch { /* retried when the profile is saved */ }
+    try { await sendEmailVerification(user); } catch { /* they can ask for another link */ }
+    joining = false;
+    enter(user);
+  } catch (err) {
+    joining = false;
+    const code = err?.code || "";
+    msg.textContent = code.includes("email-already-in-use") ? "That email already has a SayVah account. Sign in instead."
+      : code.includes("invalid-email") ? "That email address doesn't look right."
+      : code.includes("weak-password") ? "Please choose a stronger password." : friendlyError(err);
+    button.disabled = false; button.textContent = "Create account";
+  }
+}
+
 /* ---------- Shell ---------- */
 
 const NAV = [
@@ -299,10 +359,26 @@ function renderShell() {
         <a class="btn btn-gold new-request" href="#/new" aria-label="New request">${icon("plus")}<span>New request</span></a>
         <div class="me" id="me"></div>
       </aside>
-      <main class="main" id="main" tabindex="-1"></main>
+      <div class="main-col"><div id="join-banner"></div><main class="main" id="main" tabindex="-1"></main></div>
     </div>
     ${USING_EMULATORS ? `<div class="test-banner">Test mode: local emulators</div>` : ""}`;
   renderSidebarProfile();
+  renderJoinBanner();
+}
+
+// Shown until the email is confirmed and the 18+ and guidelines questions are answered.
+function renderJoinBanner() {
+  const box = document.getElementById("join-banner");
+  if (!box) return;
+  const p = state.profile || {};
+  if (isRestricted(p) || isCommunityMember(auth.currentUser, p)) { box.innerHTML = ""; return; }
+  const text = !auth.currentUser?.emailVerified ? `Confirm your email to finish joining. We sent a link to ${auth.currentUser?.email || "your email"}.`
+    : "One quick question before you join in.";
+  box.innerHTML = `<div class="notice join-banner"><span>${escapeHtml(text)}</span><button class="btn btn-gold btn-small" type="button">Continue</button></div>`;
+  box.querySelector("button").onclick = async () => {
+    try { if (await ensureCommunityMember({ auth, db, toast })) { renderJoinBanner(); toast("You're a Community Member. Welcome!", "ok"); route(); } }
+    catch (err) { toast(friendlyError(err), "err"); }
+  };
 }
 
 function renderSidebarProfile() {
@@ -333,18 +409,16 @@ function route() {
   (views[section] || viewHome)(main, decodeURIComponent(id));
 }
 
-function profileNotice(kind) {
+// Says what's missing before someone can ask for or offer this type of help ("" if nothing is).
+function profileNotice(serviceType) {
   const p = state.profile || {};
-  const ok = kind === "request" ? canRequestSeva(p) : canProvideSeva(p);
-  if (ok) return "";
-  let reason;
-  if (p.isBanned === true || p.banned === true) reason = "Your account is restricted at the moment. Contact SayVah Support if you think this is a mistake.";
-  else if (missingRequirements(p).length) reason = `Your profile still needs ${missingRequirements(p).join(", ")}. Add ${missingRequirements(p).length > 1 ? "them" : "it"} on your Profile page, then you can ${kind === "request" ? "post requests" : "offer help"}.`;
-  else if (!isVerified(p)) reason = pickFirstString(p, ["verificationStatus"]).toLowerCase() === "pending_review"
-    ? `Your account is waiting for verification by a SayVah admin. Once it's verified you can ${kind === "request" ? "post requests" : "offer help"}.`
-    : `Your account isn't verified yet. Send it for verification from your Profile page, then you can ${kind === "request" ? "post requests" : "offer help"}.`;
-  else reason = kind === "request" ? "Your account role doesn't include asking for help. You can change your role in the SayVah app." : "Your account role doesn't include volunteering. You can change your role in the SayVah app.";
-  return `<p class="notice notice-warn">${escapeHtml(reason)} <a href="#/profile">Go to your profile</a></p>`;
+  if (canTakePartIn(serviceType, p)) return "";
+  if (isRestricted(p)) return `<p class="notice notice-warn">Your account is restricted at the moment. Contact SayVah Support if you think this is a mistake.</p>`;
+  if (isOnline(serviceType)) return `<p class="notice notice-warn">Finish joining first: press Continue at the top of the page.</p>`;
+  const status = pickFirstString(p, ["verificationStatus"]).toLowerCase();
+  const reason = !isVerified(p) && status === "pending_review" ? "Your details are with a SayVah admin. In-person Seva opens once they've approved you."
+    : "In-person Seva is for Verified Members: a profile photo, your area, a phone number we can confirm, and approval by our team.";
+  return `<p class="notice notice-warn">${escapeHtml(reason)} You can still give and receive Seva online. <a href="#/profile">Go to your profile</a></p>`;
 }
 
 /* ---------- Home ---------- */
@@ -447,7 +521,7 @@ function viewHome(main) {
       <button class="btn btn-gold btn-small" data-accept="${escapeHtml(f.id)}">Accept</button></div>`));
     reqItems.filter(i => i.past && i.helper && ["accepted", "active", "in_progress"].includes(i.r.data.status)).forEach(i => needs.push(`<div class="need">${dateBlock(i.start)}<span class="row-main"><strong>${escapeHtml(i.r.data.title || "Seva request")}</strong><small>Did it go ahead?</small></span>
       <a class="btn btn-gold btn-small" href="#/helping/${i.r.id}">Mark complete</a></div>`));
-    if (!isActiveMember(p) && verificationStatus(p) !== "pending_review") needs.push(`<div class="need"><span class="need-icon">${icon("user")}</span><span class="row-main"><strong>Finish your profile</strong><small>${isVerified(p) ? "A few details are missing" : "Get verified to ask for or offer help"}</small></span>
+    if (!isActiveMember(p) && verificationStatus(p) !== "pending_review") needs.push(`<div class="need"><span class="need-icon">${icon("user")}</span><span class="row-main"><strong>${isVerified(p) ? "Finish your profile" : "Want to do Seva in person?"}</strong><small>${isVerified(p) ? "A few details are missing" : "Get verified. Online Seva is open to you already"}</small></span>
       <a class="btn btn-gold btn-small" href="#/profile">Open</a></div>`);
     counts.needs = needs.length;
     const card = document.getElementById("needs-card");
@@ -632,7 +706,7 @@ async function renderRequestDetail(detail, snap, mode) {
     if (isMine) actions = `<p class="notice">This is your request. Manage it under <a href="#/mine/${id}">My requests</a>.</p>`;
     else if (data.status !== "open") actions = `<p class="notice">This request isn't open any more.</p>`;
     else {
-      const blocker = profileNotice("help");
+      const blocker = profileNotice(data.serviceType);
       actions = blocker || `
         <form id="offer-form" class="offer">
           <h3>Offer to help</h3>
@@ -715,7 +789,7 @@ async function offerHelp(event, requestId, shown, slots) {
       const helperSnap = await tx.get(doc(db, "users", uid));
       if (!reqSnap.exists()) throw new Error("This request no longer exists.");
       const data = reqSnap.data();
-      if (!canProvideSeva(helperSnap.data() || {})) throw new Error("Complete your profile and verification before offering help.");
+      if (!canTakePartIn(data.serviceType, helperSnap.data() || {})) throw new Error(isOnline(data.serviceType) ? "Finish joining before offering help." : "In-person Seva is for Verified Members. Get verified from your Profile page.");
       const status = String(data.status || "");
       const requesterId = String(data.requesterId || "");
       const rawTitle = String(data.title || "").trim();
@@ -875,26 +949,26 @@ function toLocalInput(d) { return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-$
 function viewNewRequest(main) {
   document.title = "New request | SayVah";
   const p = state.profile || {};
-  const blocker = profileNotice("request");
+  const verified = isActiveMember(p);
   const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); tomorrow.setHours(10, 0, 0, 0);
   main.innerHTML = `
     <div class="form-page">
       <header class="page-head"><div><a class="back" href="#/mine">${icon("back")} My requests</a><h1>Ask for help</h1>
         <p class="muted">Describe what you need. Only your area and the first part of your postcode are shown to other members; your exact address is only shared with the sevadaar an admin approves.</p></div></header>
-      ${blocker}
-      <form id="new-form" class="new-form" novalidate ${blocker ? "inert" : ""}>
+      <form id="new-form" class="new-form" novalidate>
         <section class="panel">
           <h2>What do you need?</h2>
           <label class="field"><span>Title</span><input name="title" maxlength="80" required placeholder="e.g. Lift to the Gurdwara on Sunday" /></label>
           <label class="field"><span>Description</span><textarea name="description" rows="4" required placeholder="What needs doing, anything the helper should know"></textarea></label>
           <fieldset class="field"><legend>Type of help</legend><div class="chips">${REQUEST_TAGS.map(t => `<label class="chip-check"><input type="checkbox" name="tags" value="${t}" /><span>${t}</span></label>`).join("")}</div></fieldset>
-          <fieldset class="field"><legend>In person or online?</legend><div class="chips">${SERVICE_TYPES.map((t, i) => `<label class="chip-check"><input type="radio" name="serviceType" value="${t}" ${i === 0 ? "checked" : ""} /><span>${t}</span></label>`).join("")}</div></fieldset>
+          <fieldset class="field"><legend>In person or online?</legend><div class="chips">${SERVICE_TYPES.map((t, i) => `<label class="chip-check"><input type="radio" name="serviceType" value="${t}" ${i === (verified ? 0 : 1) ? "checked" : ""} /><span>${t}</span></label>`).join("")}</div></fieldset>
+          <div id="type-notice"></div>
         </section>
         <section class="panel">
           <h2>Where?</h2>
           <div class="grid2">
             <label class="field"><span>Area or town</span><input name="area" required value="${escapeHtml(pickFirstString(p, ["area", "locationName", "location"]))}" /></label>
-            <label class="field"><span>Place name <small class="muted">(optional)</small></span><input name="locationName" placeholder="e.g. Home, Tesco Camberley" /></label>
+            <label class="field in-person"><span>Place name <small class="muted">(optional)</small></span><input name="locationName" placeholder="e.g. Home, Tesco Camberley" /></label>
             <label class="field in-person"><span>Address</span><input name="locationAddress" autocomplete="street-address" /></label>
             <label class="field in-person"><span>Postcode</span><input name="postcode" autocomplete="postal-code" /></label>
           </div>
@@ -907,9 +981,9 @@ function viewNewRequest(main) {
           <button type="button" class="btn btn-line btn-small" id="add-slot">${icon("plus")} Add another time</button>
         </section>
         <section class="panel">
-          <h2>Photo</h2>
-          <p class="muted small">Every request needs a photo, so helpers can see what's involved.</p>
-          <label class="photo-drop"><input type="file" name="photo" accept="image/*" required /><span id="photo-label">Choose a photo</span><span id="photo-preview" class="photo-preview"></span></label>
+          <h2>Photo <small class="muted">(optional)</small></h2>
+          <p class="muted small">A photo can help people see what's involved. Leave out faces, addresses and anything private.</p>
+          <label class="photo-drop"><input type="file" name="photo" accept="image/*" /><span id="photo-label">Choose a photo</span><span id="photo-preview" class="photo-preview"></span></label>
           <label class="check"><input type="checkbox" name="isAnonymous" /><span>Hide my name from other members on this request</span></label>
         </section>
         <div class="submit-bar">
@@ -940,7 +1014,12 @@ function viewNewRequest(main) {
   document.getElementById("add-slot").onclick = () => addSlot(new Date(tomorrow.getTime() + slotsEl.children.length * 86400000));
 
   const inPerson = () => form.serviceType.value === "In Person";
-  const syncType = () => form.querySelectorAll(".in-person").forEach(el => el.hidden = !inPerson());
+  const syncType = () => {
+    form.querySelectorAll(".in-person").forEach(el => el.hidden = !inPerson());
+    const notice = inPerson() || isRestricted(state.profile) ? profileNotice(form.serviceType.value) : "";
+    document.getElementById("type-notice").innerHTML = notice;
+    document.getElementById("new-submit").disabled = Boolean(notice);
+  };
   form.querySelectorAll("input[name=serviceType]").forEach(r => r.addEventListener("change", syncType));
   syncType();
 
@@ -988,30 +1067,34 @@ async function submitRequest(event, form) {
     seen.add(key);
   }
   if (!slots.length) { msg.textContent = "Add at least one time."; return; }
-  if (!file) { msg.textContent = "Please add a photo of what you need help with."; return; }
-  if (!file.type.startsWith("image/")) { msg.textContent = "The photo needs to be an image file."; return; }
-  if (file.size >= 10 * 1024 * 1024) { msg.textContent = "That photo is too big. Please use one under 10 MB."; return; }
+  if (file && !file.type.startsWith("image/")) { msg.textContent = "The photo needs to be an image file."; return; }
+  if (file && file.size >= 10 * 1024 * 1024) { msg.textContent = "That photo is too big. Please use one under 10 MB."; return; }
+  const inPerson = !isOnline(serviceType);
   if (serviceType === "In Person" && (!val("locationAddress") || !val("postcode"))) { msg.textContent = "Please add an address and postcode for in-person help."; return; }
-  if (!confirm(`Post "${title}"?\n\nOther members will see the title, description, photo, ${area} and your suggested times.`)) return;
+  if (!confirm(`Post "${title}"?\n\nOther members will see the title, description,${file ? " photo," : ""} ${area} and your suggested times.`)) return;
 
   button.disabled = true; button.textContent = "Posting…";
   try {
     const uid = state.user.uid;
+    if (!inPerson && !await ensureJoined()) { button.disabled = false; button.textContent = "Post request"; return; }
     const fresh = (await getDoc(doc(db, "users", uid))).data() || {};
-    if (!canRequestSeva(fresh)) throw new Error("Complete your profile and verification before you can request Seva.");
+    if (!canTakePartIn(serviceType, fresh)) throw new Error(inPerson ? "In-person Seva is for Verified Members. Get verified from your Profile page, or ask for online help." : "Finish joining before you ask for help.");
 
     const requestRef = doc(collection(db, "requests"));
-    const storagePath = `request_images/${requestRef.id}/request_${Date.now()}.jpg`;
-    const uploaded = await uploadBytes(storageRef(storage, storagePath), file, {
-      contentType: file.type || "image/jpeg",
-      customMetadata: { requestId: requestRef.id, ownerId: uid }
-    });
-    const requestPhotoUrl = await getDownloadURL(uploaded.ref);
+    const storagePath = file ? `request_images/${requestRef.id}/request_${Date.now()}.jpg` : "";
+    let requestPhotoUrl = "";
+    if (file) {
+      const uploaded = await uploadBytes(storageRef(storage, storagePath), file, {
+        contentType: file.type || "image/jpeg",
+        customMetadata: { requestId: requestRef.id, ownerId: uid }
+      });
+      requestPhotoUrl = await getDownloadURL(uploaded.ref);
+    }
     const first = slots[0];
 
     await setDoc(requestRef, {
       title, description, area,
-      postcodeArea: outwardCode(val("postcode")),
+      postcodeArea: inPerson ? outwardCode(val("postcode")) : "",
       tags,
       dateNeeded: Timestamp.fromDate(first.startAt),
       timeFrame: formatRange(first.startAt, first.endAt),
@@ -1026,13 +1109,13 @@ async function submitRequest(event, form) {
       onBehalfOf: false
     });
     await setDoc(doc(db, "requests", requestRef.id, "private", "location"), {
-      locationName: val("locationName"),
-      locationAddress: val("locationAddress"),
-      postcode: val("postcode"),
+      locationName: inPerson ? val("locationName") : "",
+      locationAddress: inPerson ? val("locationAddress") : "",
+      postcode: inPerson ? val("postcode") : "",
       locationNotes: val("locationNotes"),
       updatedAt: serverTimestamp()
     });
-    toast("Request posted. Local sevadaars can see it now.", "ok");
+    toast("Request posted. Other members can see it now.", "ok");
     location.hash = `#/mine/${requestRef.id}`;
   } catch (err) {
     msg.textContent = friendlyError(err);
@@ -1195,6 +1278,7 @@ async function viewProfile(main) {
   const contact = contactSnap?.data() || {};
   // Older app versions kept contact details on the public profile.
   const phone = contact.phone || p.phone || "";
+  state.phone = phone;
   const homePostcode = contact.homePostcode || p.homePostcode || "";
   const areas = (areasSnap?.docs || []).map(d => ({ id: d.id, data: d.data() }))
     .filter(a => isSelectableArea(a.data))
@@ -1211,7 +1295,6 @@ async function viewProfile(main) {
   const skills = new Set(Array.isArray(p.skills) ? p.skills.map(String) : []);
   const photoUrl = String(p.photoUrl || "");
   const radius = Math.round(Number(p.preferredRadiusMiles ?? 10)) || 10;
-  const role = pickFirstString(p, ["role"]) || "Not set";
   const orgStatusText = { pending: "Waiting for the Gurdwara to confirm", approved: "Confirmed", rejected: "Not confirmed" }[originalOrgStatus] || "";
 
   main.innerHTML = `
@@ -1262,7 +1345,7 @@ async function viewProfile(main) {
           <section class="panel" id="status-panel"></section>
           <section class="panel">
             <h2>Private contact details</h2>
-            <p class="muted small">Only you, SayVah admins and your Gurdwara's admin can see these. Other members never do.</p>
+            <p class="muted small">Only you, SayVah admins and your Gurdwara's admin can see these. Other members never do. We ring your phone number to confirm it before approving you for in-person Seva.</p>
             <label class="field"><span>Phone number</span><input name="phone" type="tel" maxlength="40" autocomplete="tel" value="${escapeHtml(phone)}" /></label>
             <label class="field"><span>Home postcode</span><input name="homePostcode" maxlength="16" autocomplete="postal-code" value="${escapeHtml(homePostcode)}" /></label>
             <label class="field"><span>Emergency contact name</span><input name="emergencyContactName" maxlength="80" value="${escapeHtml(contact.emergencyContactName || "")}" /></label>
@@ -1277,7 +1360,6 @@ async function viewProfile(main) {
               <div><span>Seva given</span><b>${escapeHtml(String(trust.completedHelps ?? 0))}</b></div>
               <div><span>Help received</span><b>${escapeHtml(String(trust.completedRequests ?? 0))}</b></div>
             </div>
-            <p class="muted small">Account role: ${escapeHtml(role)}. To change it, contact SayVah Support.</p>
           </section>
         </div>
 
@@ -1323,13 +1405,17 @@ function renderStatusPanel() {
   const status = verificationStatus(p);
   const missing = missingRequirements(p);
   const review = pickFirstString(p, ["verificationReviewMessage"]);
-  const body = {
-    verified: `<p class="notice notice-ok">Your account is verified. You can ask for and offer help.</p>`,
-    incomplete: `<p class="notice notice-warn">To get verified, your profile still needs ${escapeHtml(missing.join(", ") || "approval")}.${missing.includes("your account role") ? " Your role is set when you sign up in the app; contact SayVah Support if it's missing." : ""}</p>`,
-    pending_review: `<p class="notice">Thanks, a SayVah admin is checking your account. You'll be able to post and offer help once it's verified.</p>`,
-    changes_requested: `<p class="notice notice-warn">An admin asked for some changes${review ? `: “${escapeHtml(review)}”` : "."} Update your profile, then submit it again.</p><button type="button" class="btn btn-gold btn-small" id="submit-review">Submit for verification</button>`,
-    ready_for_review: `<p class="notice">Your profile is complete. Send it to a SayVah admin to be verified.</p><button type="button" class="btn btn-gold btn-small" id="submit-review">Submit for verification</button>`
-  }[status];
+  const joined = isCommunityMember(auth.currentUser, p);
+  if (!phoneLooksRight(state.phone)) missing.push("a phone number (10 to 15 digits)");
+  const submit = `<button type="button" class="btn btn-gold btn-small" id="submit-review">Submit for verification</button>`;
+  const inPersonNeeds = `<p class="notice notice-warn">For in-person Seva, your profile still needs ${escapeHtml(missing.join(", ") || "approval")}. Add it and save, then submit for approval.</p>`;
+  const body = `<p><b>${isActiveMember(p) ? "Verified Member" : joined ? "Community Member" : "Joining"}</b></p>
+    ${status === "verified" ? "" : `<p class="muted small">Community Members give and receive Seva online, post, join groups and make friends. Verified Members can also do Seva in person and join Group Seva shifts.</p>`}` + (
+    status === "verified" ? (missingRequirements(p).length ? `<p class="notice notice-warn">You're approved, but your profile still needs ${escapeHtml(missingRequirements(p).join(", "))}.</p>` : `<p class="notice notice-ok">You're approved for Seva in person and online.</p>`)
+    : status === "pending_review" ? `<p class="notice">Thanks, a SayVah admin is checking your details and will ring your number. In-person Seva opens once you're approved.</p>`
+    : (status === "changes_requested" ? `<p class="notice notice-warn">An admin asked for some changes${review ? `: “${escapeHtml(review)}”` : "."} Update your profile, then submit it again.</p>` : "")
+      + (status === "incomplete" || missing.length ? inPersonNeeds : status === "changes_requested" ? submit : `<p class="notice">Your profile is ready. Send it to a SayVah admin for approval.</p>${submit}`)
+  ) + `<p class="muted small">${escapeHtml(NOT_A_BACKGROUND_CHECK)}</p>`;
   panel.innerHTML = `<h2>Account status</h2>${body}`;
   document.getElementById("submit-review")?.addEventListener("click", submitForReview);
 }
@@ -1342,6 +1428,8 @@ async function submitForReview(e) {
     const uid = state.user.uid;
     const latest = (await getDoc(doc(db, "users", uid))).data() || {};
     if (verificationStatus(latest) === "pending_review") return;
+    const contact = (await getDoc(doc(db, "users", uid, "private", "contact"))).data() || {};
+    if (!phoneLooksRight(contact.phone || latest.phone)) throw new Error("Please add and save a phone number we can ring to confirm.");
     if (missingRequirements(latest).length || isVerified(latest)) throw new Error("Please complete the missing profile items and save first.");
     await setDoc(doc(db, "users", uid), {
       verificationStatus: "pending_review",
@@ -1525,13 +1613,15 @@ function renderEventDetail(detail, ev, mine) {
   if (!ev) { detail.innerHTML = `<div class="detail-empty"><p>This event has been removed.</p></div>`; return; }
   const ended = ev.endAt <= new Date();
   const cancelled = ev.status === "cancelled";
-  const canJoin = !mine && ev.status === "published" && !ended;
+  const open = !mine && ev.status === "published" && !ended;
+  const canJoin = open && isActiveMember(state.profile);
   const myShift = mine ? ev.shifts.find(s => s.id === mine.shiftId) : null;
   let banner = "";
   if (cancelled) banner = `<p class="notice notice-warn">This event has been cancelled.</p>`;
   else if (myShift) banner = `<p class="notice notice-ok">You're going: ${escapeHtml(myShift.label || "Seva")}, ${escapeHtml(formatTime(myShift.startAt))}-${escapeHtml(formatTime(myShift.endAt))}. Thank you for your seva.</p>`;
   else if (ended) banner = `<p class="notice">This event has finished.</p>`;
   else if (state.profile?.isBanned === true || state.profile?.banned === true) banner = `<p class="notice notice-warn">Your account is restricted at the moment, so you can't sign up.</p>`;
+  else if (open && !canJoin) banner = profileNotice("In Person");
 
   detail.innerHTML = `
     <article class="request">
@@ -1639,7 +1729,7 @@ function viewSangat(main, selectedId) {
           <h1>Local Sangat</h1>
           <div id="incoming"></div>
           <div class="filters">
-            <input id="s-search" type="search" placeholder="Search by name, role or area" aria-label="Search members" />
+            <input id="s-search" type="search" placeholder="Search by name or area" aria-label="Search members" />
             <div class="row">
               <label class="field select-inline"><span class="sr-only">Area</span><select id="s-area"></select></label>
             </div>
@@ -1671,17 +1761,17 @@ function viewSangat(main, selectedId) {
       </div>` : "";
     const friendIds = new Set(requests.filter(r => r.status === "accepted").map(r => r.senderId === uid ? r.receiverId : r.senderId));
     const q = search.toLowerCase();
-    const rows = users.filter(u => u.id !== uid && isActiveMember(u.data) && !state.blocked.has(u.id))
+    const rows = users.filter(u => u.id !== uid && isListedMember(u.data) && !state.blocked.has(u.id))
       .filter(u => mode === "friends" ? friendIds.has(u.id) : mode === "all" || !areaId || memberArea(u.data, areas)?.id === areaId)
-      .filter(u => !q || [displayName(u.data), pickFirstString(u.data, ["role", "communityRole", "userType"]), pickFirstString(u.data, ["locationName", "area", "location"])].join(" ").toLowerCase().includes(q))
+      .filter(u => !q || [displayName(u.data), pickFirstString(u.data, ["locationName", "area", "location"])].join(" ").toLowerCase().includes(q))
       .sort((a, b) => displayName(a.data).toLowerCase().localeCompare(displayName(b.data).toLowerCase()));
     listEl.innerHTML = rows.length ? rows.map(u => {
       const rel = relationshipStatus(requests, uid, u.id);
       const pill = { friends: `<span class="pill status-accepted">Friends</span>`, sent: `<span class="pill status-closed">Request sent</span>`, incoming: `<span class="pill status-pending">Wants to connect</span>` }[rel] || "";
       return `<a class="list-item ${u.id === selectedId ? "active" : ""}" href="#/sangat/${encodeURIComponent(u.id)}">${avatarHtml(u.data, "avatar avatar-md")}
         <div class="row-main"><strong>${escapeHtml(displayName(u.data))}</strong>
-        <small>${escapeHtml([pickFirstString(u.data, ["locationName", "area", "location"]), pickFirstString(u.data, ["role", "communityRole", "userType"])].filter(Boolean).join(" · "))}</small></div>${pill}</a>`;
-    }).join("") : `<p class="empty pad">${mode === "friends" ? "No friends yet. Open someone's profile and press Add friend." : search ? "No members found." : "No verified SayVah members are listed in this area yet."}</p>`;
+        <small>${escapeHtml([pickFirstString(u.data, ["locationName", "area", "location"]), isActiveMember(u.data) ? "Verified Member" : "Community Member"].filter(Boolean).join(" · "))}</small></div>${pill}</a>`;
+    }).join("") : `<p class="empty pad">${mode === "friends" ? "No friends yet. Open someone's profile and press Add friend." : search ? "No members found." : "No SayVah members are listed in this area yet."}</p>`;
     document.querySelectorAll("[data-accept]").forEach(b => b.onclick = () => respondFriend(b.dataset.accept, "accepted"));
     document.querySelectorAll("[data-decline]").forEach(b => b.onclick = () => respondFriend(b.dataset.decline, "declined"));
   };
@@ -1752,7 +1842,7 @@ function renderMemberDetail(detail, id, data, trust, endorseCount, endorsedByMe,
         ${avatarHtml(data, "avatar-lg")}
         <div>
           <h2>${escapeHtml(displayName(data))}</h2>
-          <p class="muted">${escapeHtml([pickFirstString(data, ["locationName", "area", "location"]), pickFirstString(data, ["role", "communityRole", "userType"])].filter(Boolean).join(" · "))}</p>
+          <p class="muted">${escapeHtml([pickFirstString(data, ["locationName", "area", "location"]), isActiveMember(data) ? "Verified Member" : "Community Member"].filter(Boolean).join(" · "))}</p>
           <div class="request-head">
             ${isVerified(data) ? `<span class="pill status-accepted">Verified</span>` : ""}
             <span class="pill ${scoreClass}">Trust ${score}</span>
@@ -1789,7 +1879,7 @@ function renderMemberDetail(detail, id, data, trust, endorseCount, endorsedByMe,
 // Mirrors CommunitySocialService.sendFriendRequest.
 async function sendFriendRequest(btn, otherUid) {
   const uid = state.user.uid;
-  if (otherUid === uid) return;
+  if (otherUid === uid || !await ensureJoined()) return;
   btn.disabled = true; btn.textContent = "Sending…";
   const ref = doc(db, "friendRequests", friendRequestId(uid, otherUid));
   try {
@@ -1800,7 +1890,7 @@ async function sendFriendRequest(btn, otherUid) {
     });
     toast("Friend request sent.", "ok");
   } catch (err) {
-    toast(String(err?.code || "").includes("permission-denied") ? "Couldn't send the request. You both need verified SayVah accounts." : friendlyError(err), "err");
+    toast(String(err?.code || "").includes("permission-denied") ? "Couldn't send the request. They may not be taking friend requests." : friendlyError(err), "err");
     btn.disabled = false; btn.textContent = "Add friend";
   }
 }
@@ -1809,6 +1899,7 @@ async function sendFriendRequest(btn, otherUid) {
 async function respondFriend(otherUid, status) {
   if (!["accepted", "declined"].includes(status)) return;
   try {
+    if (status === "accepted" && !await ensureJoined()) return;
     await setDoc(doc(db, "friendRequests", friendRequestId(state.user.uid, otherUid)), { status, updatedAt: serverTimestamp() }, { merge: true });
     toast(status === "accepted" ? "You're now friends." : "Request declined.", "ok");
   } catch (err) { toast(friendlyError(err), "err"); }

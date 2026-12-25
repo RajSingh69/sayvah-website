@@ -590,3 +590,8 @@ td, dd { overflow-wrap: anywhere; }
     align-items: flex-start;
   }
 }
+
+/* Community admin forms */
+.stack-form { display: grid; gap: 10px; max-width: 640px; margin-bottom: 14px; }
+.stack-form input, .stack-form select, .stack-form textarea { min-height: 40px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: #081522; color: #e7eef5; font: inherit; }
+.stack-form button { justify-self: start; }

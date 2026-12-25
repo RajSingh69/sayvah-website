@@ -1,0 +1,7 @@
+# GitHub Pages: keep internal documents and backend code off the public website.
+exclude:
+  - PRODUCT.md
+  - README.md
+  - functions
+  - firebase.json
+  - .firebaserc

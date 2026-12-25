@@ -1,4 +1,4 @@
-const SUPPORT_EMAIL = 'support@sayvah.co.uk';
+const SUPPORT_EMAIL = 'rajan@s3dsystems.com';
 
 const LAUNCH_DATE = new Date('2026-08-31T23:00:00.000Z'); // 2026-09-01 00:00 Europe/London, which is 23:00 UTC during BST.
 const countdown = document.getElementById('launch-countdown');
@@ -79,8 +79,8 @@ pathButtons.forEach(button => button.addEventListener('click', () => {
 }));
 
 const guides = {
-  account: { title: 'Create your account', steps: ['Download and open SayVah.', 'Choose the sign-up option and enter your account details.', 'Select your local area.', 'Add a clear profile picture and useful profile information.', 'Review your settings and finish your profile before requesting or offering help.'] },
-  request: { title: 'Create a request', steps: ['Open the Requests tab.', 'Tap Create Request.', 'Choose the most suitable request type.', 'Describe exactly what practical support you need.', 'Add the relevant date, time and general area.', 'Review the request before publishing it.'] },
+  account: { title: 'Create your account', steps: ['Open SayVah in the app or on this website and choose to join.', 'Enter your name, email and a password.', 'Confirm you are 18 or over and agree to the terms and guidelines.', 'Open the link we email you. You can now give and receive Seva online, post and join groups.', 'For Seva in person, add your photo, area and phone number, then submit for approval. We ring you to confirm the number.'] },
+  request: { title: 'Create a request', steps: ['Open the Requests tab.', 'Tap Create Request.', 'Choose the most suitable request type.', 'Describe exactly what practical support you need.', 'Add the relevant date, time and general area. A photo is optional.', 'Review the request before publishing it.'] },
   offer: { title: 'Offer to help', steps: ['Open Browse Requests.', 'Choose a request that genuinely suits your availability and ability.', 'Read every detail carefully.', 'Use the app to offer your help.', 'Wait for the requester or admin process before proceeding.', 'Confirm the agreed details in chat.'] },
   chat: { title: 'Use chat safely', steps: ['Keep messages relevant to the request.', 'Do not share unnecessary private information.', 'Confirm the task, timing and meeting arrangements clearly.', 'If something becomes inappropriate, stop the conversation and use the safety tools.'] },
   report: { title: 'Report or block a user', steps: ['Open the relevant user, request or conversation.', 'Choose the report option and select the closest reason.', 'Add a clear explanation where needed.', 'Block the user if you do not want further contact.', 'If someone is in immediate danger, contact the appropriate emergency service.'] },
@@ -132,9 +132,15 @@ document.querySelectorAll('.accordion article').forEach(item => {
   });
 });
 
+// The website doesn't send email itself: it opens the visitor's own email app with the
+// message filled in. We can't tell whether they sent it, so never show a "sent" message.
 document.getElementById('contact-form')?.addEventListener('submit', event => {
   event.preventDefault();
   const form = new FormData(event.currentTarget);
+  const status = document.getElementById('contact-status');
+  if (status) {
+    status.textContent = `Your email app should now open with your message ready. It isn't sent until you press send there. If nothing opened, email us directly at ${SUPPORT_EMAIL}.`;
+  }
   const subject = encodeURIComponent(`SayVah website enquiry - ${form.get('topic')}`);
   const body = encodeURIComponent(`Name: ${form.get('name')}\nEmail: ${form.get('email')}\nTopic: ${form.get('topic')}\n\n${form.get('message')}`);
   window.location.href = `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${body}`;

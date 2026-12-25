@@ -1,22 +1,23 @@
 # SayVah public website
 
-A responsive static information / onboarding website designed to visually match the SayVah Flutter app.
+Static site for https://sayvah.co.uk, hosted on GitHub Pages. No build step.
 
-## Files
-- `index.html` — website content
-- `styles.css` — responsive styling
-- `script.js` — mobile menu, tabs, guides, FAQs and contact mailto form
-- `assets/` — real SayVah screenshots supplied for the site
+## Pages
+- `index.html`: homepage
+- `safety/`: Safety & Trust hub
+  - `safety/code-of-conduct/`: Code of Conduct
+  - `safety/safeguarding/`: Safeguarding
+  - `safety/incidents/`: Report a concern and emergency guidance
+  - `safety/consent/`: Agreements and consent
+- `terms/`: Terms of Use (v1.0 draft, under legal review)
+- `privacy/`: Privacy Policy (v1.0 draft, under legal review)
+- `app/`: the SayVah web app (members sign in here)
+- `admin/`: Admin Hub
 
-## Quick launch
-Upload the contents of this folder to your web hosting public directory (`public_html`, GitHub Pages, Netlify, Firebase Hosting, etc.). No build step is required.
+## Shared files
+- `styles.css`: styles for the homepage and policy pages
+- `script.js`: menu, FAQs, guides and contact form
+- `firebase.js`: homepage sign-up form and live areas list
 
-## Change before publishing
-1. In `script.js`, update `SUPPORT_EMAIL`.
-2. App Store and Google Play download links are set in `index.html`; update them there only if the live store URLs change.
-3. Replace the `#` Privacy Policy and Terms links when those pages are available.
-4. Update the visible statistics whenever required, or later connect them to Firebase.
-5. Replace the placeholder sevadaar cards with approved public profiles only.
-
-## Future phase
-The public website can later be connected to Firebase for live stats, approved sevadaar profiles, public requests, FAQ/Q&A content, announcements and eventually web account login.
+## Internal documents (not published, see `_config.yml`)
+- `PRODUCT.md`: product notes

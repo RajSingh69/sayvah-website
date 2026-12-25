@@ -114,6 +114,9 @@ input[type="datetime-local"] { color-scheme: dark; }
 .me-row div { min-width: 0; display: grid; }
 .me-row strong, .me-row small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .me-row small { color: var(--text-2); font-size: 0.82rem; }
+.main-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.main-col .main { flex: 1; min-height: 0; }
+.join-banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin: 16px clamp(20px, 3vw, 40px) 0; }
 .main { overflow-y: auto; outline: none; }
 .test-banner { position: fixed; bottom: 12px; right: 12px; padding: 6px 12px; border-radius: 8px; background: var(--amber); color: #1a1205; font-weight: 700; font-size: 0.8rem; z-index: 90; }
 

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="theme-color" content="#0A111C" />
+  <title>Community | SayVah</title>
+  <meta name="description" content="What's happening in the SayVah Sangat: discussions, Come Join Me activities, What's On events, community needs, Seva offers, local chat and resources." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700;900&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="../app/app.css" />
+  <link rel="stylesheet" href="community.css" />
+</head>
+<body>
+  <header class="c-top">
+    <a class="c-brand" href="/"><span class="c-mark" aria-hidden="true">ੴ</span><span>SayVah</span></a>
+    <nav class="c-links" aria-label="Site">
+      <a href="/">Home</a>
+      <a href="/community/" aria-current="page">Community</a>
+      <a href="/safety/">Safety</a>
+      <a href="/app/">Web app</a>
+    </nav>
+    <div id="who" class="c-who"></div>
+  </header>
+
+  <main class="c-main">
+    <section class="c-hero">
+      <p class="c-kicker">The SayVah Sangat</p>
+      <h1>Seva comes in all forms.</h1>
+      <p class="muted">A walk with someone new, a question answered, a lift to the Gurdwara, a hand at an event. See what's happening, then join in.</p>
+    </section>
+
+    <div class="c-bar">
+      <nav class="c-tabs" id="tabs" aria-label="Community sections">
+        <a href="#feed" data-tab="feed">Feed</a>
+        <a href="#discussions" data-tab="discussions">Discussions</a>
+        <a href="#join" data-tab="join">Come Join Me</a>
+        <a href="#whatson" data-tab="whatson">What's On</a>
+        <a href="#needs" data-tab="needs">Needs</a>
+        <a href="#offers" data-tab="offers">Seva offers</a>
+        <a href="#groups" data-tab="groups">Groups</a>
+        <a href="#near" data-tab="near">Near me</a>
+        <a href="#chat" data-tab="chat">Chat</a>
+        <a href="#friends" data-tab="friends">Friends</a>
+        <a href="#resources" data-tab="resources">Resources</a>
+      </nav>
+      <label class="c-area"><span class="sr-only">Area</span><select id="area"><option value="">All of SayVah</option></select></label>
+    </div>
+
+    <div id="view" class="c-view" aria-live="polite"><p class="muted">Loading the community…</p></div>
+  </main>
+
+  <footer class="c-foot muted small">
+    <p>Community posts are public. Never share anyone's private details. In an emergency call 999. <a href="/safety/incidents/">Report a concern</a> · <a href="/terms/">Terms</a> · <a href="/privacy/">Privacy</a></p>
+    <p>SayVah is operated by Rajan Bhamra, trading as S3D Systems.</p>
+  </footer>
+
+  <script type="module" src="community.js"></script>
+</body>
+</html>
