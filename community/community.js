@@ -635,7 +635,7 @@ function viewChat(activityRoom = "") {
     const msgs = snap.docs.filter(d => !blocked.has(d.data().authorId)).reverse();
     box.innerHTML = msgs.length ? msgs.map(d => {
       const m = d.data(); const mine = m.authorId === state.user.uid;
-      return `<div class="bubble ${mine ? "mine" : ""}"><small>${esc(m.authorName)}</small><p>${esc(m.text)}</p><time>${esc(ago(toDate(m.createdAt)))}${mine ? ` · <button class="link-button" data-del="${d.id}">delete</button>` : ` · <button class="link-button" data-rep="${d.id}">report</button>`}</time></div>`;
+      return `<div class="bubble ${mine ? "mine" : ""}"><small>${esc(m.authorName)}</small><p>${esc(m.text)}</p><time>${esc(ago(toDate(m.createdAt)))}${mine ? ` · <button class="link-button" data-del="${esc(d.id)}">delete</button>` : ` · <button class="link-button" data-rep="${esc(d.id)}">report</button>`}</time></div>`;
     }).join("") : `<p class="muted">No messages yet. Say Sat Sri Akal!</p>`;
     box.scrollTop = box.scrollHeight;
     box.querySelectorAll("[data-del]").forEach(b => b.onclick = () => deleteDoc(doc(db, `communityRooms/${roomId}/messages/${b.dataset.del}`)).catch(e => toast(friendlyError(e), "err")));
