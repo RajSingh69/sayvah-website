@@ -25,6 +25,7 @@ import {
   addDoc,
   serverTimestamp,
   getCountFromServer,
+  runTransaction,
   onSnapshot
 } from "https://www.gstatic.com/firebasejs/12.1.0/firebase-firestore.js";
 import {
@@ -47,14 +48,19 @@ const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const db = getFirestore(app);
 const functions = getFunctions(app, "europe-west2");
+const appFunctions = getFunctions(app, "us-central1");
 // Local testing only: http://localhost:<port>/admin/?emulator=1 talks to the Firebase emulators.
 if (["localhost", "127.0.0.1"].includes(location.hostname) && new URLSearchParams(location.search).has("emulator")) {
-  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
-  connectFirestoreEmulator(db, "127.0.0.1", 8089);
-  connectFunctionsEmulator(functions, "127.0.0.1", 5001);
+  // ?emulator=2 is a second port set, for when another project already uses the defaults.
+  const second = new URLSearchParams(location.search).get("emulator") === "2";
+  connectAuthEmulator(auth, `http://127.0.0.1:${second ? 19099 : 9099}`, { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", second ? 18089 : 8089);
+  connectFunctionsEmulator(functions, "127.0.0.1", second ? 15001 : 5001);
+  connectFunctionsEmulator(appFunctions, "127.0.0.1", second ? 15001 : 5001);
 }
 const preparePermanentUserDeletion = httpsCallable(functions, "preparePermanentUserDeletion");
-const deleteUserPermanently = httpsCallable(functions, "deleteUserPermanently");
+// The same deletion the app uses when members delete their own account.
+const adminDeleteUser = httpsCallable(appFunctions, "adminDeleteUser");
 
 const COLLECTIONS = {
   users: "users",
@@ -71,11 +77,14 @@ const COLLECTIONS = {
   launchSignups: "launchSignups",
   communityQuestions: "community_questions",
   trustProfiles: "trustProfiles",
+  safetyAlerts: "safety_alerts",
+  sevaEvents: "sevaEvents",
   audit: "adminAuditLogs"
 };
 
 const navItems = [
   ["dashboard", "Dashboard", "◆"],
+  ["approvals", "Seva Approvals", "✓"],
   ["current-seva", "Current Seva", "●"],
   ["requests", "Requests", "□"],
   ["users", "All Users", "U"],
@@ -86,8 +95,10 @@ const navItems = [
   ["chats", "Chats", "✉"],
   ["reports", "Reports & Safety", "!"],
   ["community", "Community", "♥"],
+  ["group-seva", "Group Seva", "G"],
   ["areas", "Areas", "⌖"],
   ["gurdwaras", "Gurdwaras", "⌂"],
+  ["affiliations", "Gurdwara Affiliations", "≈"],
   ["organisations", "Organisations", "◇"],
   ["launch", "Launch Signups", "+"],
   ["qa", "Community Q&A", "?"],
@@ -102,6 +113,8 @@ const state = {
   filters: {},
   verificationRows: [],
   verificationUnsubscribe: null,
+  waiting: { approvals: 0, reports: 0, affiliations: 0 },
+  waitingUnsubscribes: [],
   deletionInProgress: false
 };
 
@@ -231,6 +244,7 @@ function resetAdminState() {
   state.adminProfile = null;
   state.cache.clear();
   stopVerificationListener();
+  stopWaitingListeners();
 }
 
 function bindChrome() {
@@ -244,7 +258,7 @@ function bindChrome() {
 }
 
 function renderNav() {
-  const pending = state.verificationRows.filter((row) => verificationState(row) === "pending").length;
+  const waiting = { ...state.waiting, verification: state.verificationRows.filter((row) => verificationState(row) === "pending").length };
   const groups = new Map([
     ["users", "Users"],
     ["chats", "Community / Safety"],
@@ -253,9 +267,11 @@ function renderNav() {
   ]);
   el.nav.innerHTML = navItems.map(([id, label, icon]) => {
     const heading = groups.has(id) ? `<span class="nav-section">${escapeHtml(groups.get(id))}</span>` : "";
-    const badge = id === "verification" && pending ? `<strong class="nav-badge">${pending}</strong>` : "";
-    const attention = id === "verification" && pending ? " has-pending" : "";
-    return `${heading}<button class="nav-item${attention}" data-page="${id}" type="button"><span>${icon}</span><span class="nav-label">${label}</span>${badge}</button>`;
+    const pending = waiting[id] || 0;
+    const badge = pending ? `<strong class="nav-badge">${pending}</strong>` : "";
+    const attention = pending ? " has-pending" : "";
+    const active = id === state.page ? " active" : "";
+    return `${heading}<button class="nav-item${attention}${active}" data-page="${id}" type="button"><span>${icon}</span><span class="nav-label">${label}</span>${badge}</button>`;
   }).join("");
   el.nav.querySelectorAll("button").forEach((button) => {
     button.addEventListener("click", () => {
@@ -273,6 +289,9 @@ async function renderPage(page) {
   setContent(loadingPanel(item[1]));
   try {
     if (page === "dashboard") return renderDashboard();
+    if (page === "approvals") return await renderApprovals();
+    if (page === "group-seva") return await renderGroupSeva();
+    if (page === "affiliations") return await renderAffiliations();
     if (page === "current-seva") return renderRequestsModule("current-seva");
     if (page === "requests") return renderRequestsModule("requests");
     if (page === "users") return renderUsersModule("users");
@@ -423,6 +442,207 @@ function renderVerificationContent() {
   bindTabs("verification");
   bindRecordClicks(rows, "user");
 }
+// Live counts beside the navigation, so waiting approvals and calls for help are never missed.
+function startWaitingListeners() {
+  stopWaitingListeners();
+  const watch = (key, q) => state.waitingUnsubscribes.push(onSnapshot(q, (snap) => { state.waiting[key] = snap.size; renderNav(); }, (error) => console.error(`Waiting count failed: ${key}`, error)));
+  watch("approvals", query(collection(db, COLLECTIONS.requests), where("status", "==", "pending_admin_approval")));
+  watch("reports", query(collection(db, COLLECTIONS.safetyAlerts), where("status", "==", "open")));
+  watch("affiliations", query(collection(db, COLLECTIONS.users), where("organisationStatus", "==", "pending")));
+}
+function stopWaitingListeners() {
+  state.waitingUnsubscribes.forEach((stop) => stop());
+  state.waitingUnsubscribes = [];
+  state.waiting = { approvals: 0, reports: 0, affiliations: 0 };
+}
+
+async function writeAudit(action, targetType, targetId, summary, extra = {}) {
+  await addDoc(collection(db, COLLECTIONS.audit), { adminUid: state.user.uid, action, targetType, targetId, timestamp: serverTimestamp(), summary, ...extra });
+}
+async function memberById(uid) {
+  if (!uid) return null;
+  const snap = await getDoc(doc(db, COLLECTIONS.users, uid));
+  return snap.exists() ? { id: snap.id, ...snap.data() } : null;
+}
+const isOnlineSeva = (r) => r.serviceType === "Online";
+const pendingHelperOf = (r) => r.pendingHelperId || r.pendingHelperUid || "";
+// In-person Seva is for Verified Members only. The helper may have lost that since they offered.
+function approvalBlocker(request, requester, helper) {
+  if (!requester) return "The requester's account no longer exists.";
+  if (!helper) return "The helper's account no longer exists.";
+  for (const [who, member] of [["requester", requester], ["helper", helper]]) {
+    if (isBanned(member)) return `The ${who} is banned.`;
+    if (!isOnlineSeva(request) && verificationState(member) !== "verified") return `The ${who} isn't a Verified Member, which in-person Seva needs.`;
+  }
+  return "";
+}
+
+async function renderApprovals() {
+  const snap = await getDocs(query(collection(db, COLLECTIONS.requests), where("status", "==", "pending_admin_approval")));
+  const rows = await Promise.all(snap.docs.map(async (d) => {
+    const row = { id: d.id, ...d.data() };
+    const [requester, helper] = await Promise.all([memberById(row.requesterId), memberById(pendingHelperOf(row))]);
+    return { ...row, requester, helper, blocker: approvalBlocker(row, requester, helper) };
+  }));
+  rows.sort((a, b) => timestampMs(a.pendingApprovalAt || a.createdAt) - timestampMs(b.pendingApprovalAt || b.createdAt));
+  const person = (label, u) => `<div class="approval-person">${u ? avatar(u) : ""}<div><small class="muted">${label}</small><strong>${escapeHtml(u ? displayName(u) : "Account not found")}</strong>${u ? `<span>${statusPill(verificationLabel(u))}${isBanned(u) ? banPill(u) : ""}</span>` : ""}</div>${u ? `<button class="soft-button" type="button" data-member="${escapeAttr(u.id)}">Profile</button>` : ""}</div>`;
+  setContent(`<section class="panel"><div class="panel-head"><h2>Offers waiting for you</h2><span class="muted">Approving opens a chat between the two members</span></div>
+    ${rows.length ? rows.map((r) => `<article class="approval-card"><h3>${escapeHtml(requestTitle(r))}</h3>
+      <p class="muted">${escapeHtml(r.serviceType || "Type not set")} · ${escapeHtml(areaOf(r))}${r.confirmedStartAt ? ` · ${formatDate(r.confirmedStartAt)}` : ""}</p>
+      ${r.description ? `<p>${escapeHtml(r.description)}</p>` : ""}
+      <div class="approval-people">${person("Needs help", r.requester)}${person("Offered to help", r.helper)}</div>
+      ${r.blocker ? `<p class="error">Can't be approved. ${escapeHtml(r.blocker)}</p>` : ""}
+      <div class="action-row"><button class="success-button" type="button" data-decide="approve" data-id="${escapeAttr(r.id)}" ${r.blocker ? "disabled" : ""}>Approve and open chat</button><button class="warning-button" type="button" data-decide="reject" data-id="${escapeAttr(r.id)}">Turn down offer</button></div></article>`).join("") : `<div class="empty">No offers are waiting.</div>`}</section>`);
+  const byId = (id) => rows.find((r) => r.id === id);
+  el.content.querySelectorAll("[data-member]").forEach((b) => b.addEventListener("click", async () => openDetail("user", await memberById(b.dataset.member))));
+  el.content.querySelectorAll("[data-decide]").forEach((b) => b.addEventListener("click", () => {
+    const row = byId(b.dataset.id);
+    const approve = b.dataset.decide === "approve";
+    askConfirm(approve
+      ? `Connect ${displayName(row.helper)} with ${displayName(row.requester)} for "${requestTitle(row)}"? They'll be able to chat, and the helper will see the private address.`
+      : `Turn down this offer for "${requestTitle(row)}"? The request goes back to open so someone else can help.`,
+    approve ? "Approve" : "Turn down", approve ? "success-button" : "warning-button",
+    () => approve ? approveConnection(row) : rejectConnection(row),
+    approve ? "Connection approved. Their chat is open." : "Offer turned down. The request is open again.");
+  }));
+}
+
+function askConfirm(copy, label, className, task, done) {
+  configureDeleteConfirmation(false);
+  el.confirmCopy.textContent = copy;
+  el.confirmModal.hidden = false;
+  el.confirmSubmit.textContent = label;
+  el.confirmSubmit.className = className;
+  el.confirmSubmit.disabled = false;
+  el.confirmSubmit.onclick = async () => {
+    el.confirmSubmit.disabled = true;
+    try {
+      await task();
+      state.cache.clear();
+      closeConfirm();
+      closeModal();
+      showToast(done);
+      renderPage(state.page);
+    } catch (error) {
+      console.error("Admin action failed", error);
+      closeConfirm();
+      showToast(error?.userMessage || "That didn't work. Refresh and try again.", "error");
+    }
+  };
+}
+
+// Writes the same records as the phone app's admin approval (_approveRequest in main_home_screen.dart), so both
+// apps open the same chat. A transaction stops two admins deciding the same offer.
+async function decideConnection(row, write) {
+  const requestRef = doc(db, COLLECTIONS.requests, row.id);
+  await runTransaction(db, async (tx) => {
+    const snap = await tx.get(requestRef);
+    const data = snap.data() || {};
+    if (data.status !== "pending_admin_approval" || pendingHelperOf(data) !== pendingHelperOf(row)) {
+      throw Object.assign(new Error("stale"), { userMessage: "This offer has already been dealt with or has changed." });
+    }
+    await write(tx, requestRef, data);
+  });
+}
+const auditIn = (tx, action, id, summary) => tx.set(doc(collection(db, COLLECTIONS.audit)), { adminUid: state.user.uid, action, targetType: "request", targetId: id, timestamp: serverTimestamp(), summary });
+
+function approveConnection(row) {
+  return decideConnection(row, async (tx, requestRef, data) => {
+    const now = serverTimestamp(), me = state.user.uid, helperId = pendingHelperOf(data), requesterId = data.requesterId;
+    const [requesterSnap, helperSnap] = await Promise.all([requesterId, helperId].map((uid) => tx.get(doc(db, COLLECTIONS.users, uid))));
+    const blocker = approvalBlocker(data, requesterSnap.data(), helperSnap.data());
+    if (blocker) throw Object.assign(new Error("blocked"), { userMessage: blocker });
+    const people = [requesterId, helperId];
+    const chatId = data.chatId || `chat_${row.id}`, sessionId = data.sessionId || `session_${row.id}`, locationSessionId = data.locationSessionId || `location_${row.id}`;
+    const title = String(data.title || "Seva request"), photo = { requestPhotoUrl: data.requestPhotoUrl || "", requestPhotoStoragePath: data.requestPhotoStoragePath || "" };
+    const approved = { connectionStatus: "approved", helperStatus: "approved", adminApproved: true };
+    const decided = { adminApprovedAt: now, adminApprovedBy: me };
+    const opening = "Admin approved this seva connection. You can now chat.";
+    const merge = { merge: true };
+    tx.set(requestRef, {
+      ...approved, ...decided, status: "accepted", requestStatus: "accepted", pendingHelperId: null, pendingHelperUid: null,
+      helperApprovalStatus: "approved", approvedHelperId: helperId, acceptedBy: helperId, helperId, acceptedAt: now,
+      chatId, sessionId, locationSessionId, chatEnabled: true, canChat: true, isChatLocked: false, locked: false,
+      adminApprovalStatus: "approved", approvedAt: now, approvedBy: me, rejectedAt: null, rejectedBy: null, rejectionReason: null, updatedAt: now
+    }, merge);
+    tx.set(doc(db, COLLECTIONS.chats, chatId), {
+      ...approved, ...photo, chatId, requestId: row.id, requestTitle: title, requesterId, helperId, acceptedBy: helperId,
+      participants: people, participantIds: people, userIds: people, members: people, status: "active", chatStatus: "active",
+      adminApprovalStatus: "approved", chatEnabled: true, canChat: true, isLocked: false, locked: false,
+      createdAt: now, updatedAt: now, lastMessage: opening, lastMessageAt: now, lastMessageSenderId: "system"
+    }, merge);
+    tx.set(doc(db, COLLECTIONS.sessions, sessionId), {
+      ...approved, ...decided, ...photo, sessionId, requestId: row.id, chatId, title, area: data.area || "", serviceType: data.serviceType || "",
+      timeFrame: data.timeFrame || "", dateNeeded: data.dateNeeded ?? null, requesterId, helperId, acceptedBy: helperId,
+      participants: people, participantIds: people, status: "active", sessionStatus: "active", adminApprovalStatus: "approved", createdAt: now, updatedAt: now
+    }, merge);
+    tx.set(doc(db, COLLECTIONS.locationSessions, locationSessionId), {
+      ...approved, ...decided, locationSessionId, sessionId, requestId: row.id, chatId, requesterId, helperId,
+      participants: people, participantIds: people, status: "approved", updatedAt: now
+    }, merge);
+    tx.set(doc(collection(db, COLLECTIONS.chats, chatId, "messages")), { senderId: "system", senderName: "SayVah", type: "system", message: opening, text: opening, createdAt: now });
+    auditIn(tx, "connection_approved", row.id, `Helper approved for ${title}`);
+  });
+}
+
+function rejectConnection(row) {
+  return decideConnection(row, async (tx, requestRef, data) => {
+    const now = serverTimestamp(), me = state.user.uid, rejected = { adminRejected: true, adminRejectedAt: now, adminRejectedBy: me }, merge = { merge: true };
+    tx.set(requestRef, {
+      status: "open", requestStatus: "open", connectionStatus: "open", acceptedBy: null, helperId: null, approvedHelperId: null,
+      pendingHelperId: null, pendingHelperUid: null, acceptedAt: null, chatId: null, sessionId: null, locationSessionId: null,
+      adminApproved: false, adminApprovalStatus: "rejected", rejectedAt: now, rejectedBy: me, rejectionReason: "Admin rejected connection request", updatedAt: now
+    }, merge);
+    if (data.chatId) tx.set(doc(db, COLLECTIONS.chats, data.chatId), { status: "rejected_by_admin", ...rejected }, merge);
+    if (data.sessionId) tx.set(doc(db, COLLECTIONS.sessions, data.sessionId), { status: "cancelled", adminApprovalStatus: "rejected", ...rejected }, merge);
+    if (data.locationSessionId) tx.set(doc(db, COLLECTIONS.locationSessions, data.locationSessionId), { status: "rejected", adminApproved: false, ...rejected }, merge);
+    auditIn(tx, "connection_rejected", row.id, `Offer turned down for ${requestTitle(data)}`);
+  });
+}
+
+async function renderGroupSeva() {
+  const rows = (await safeGet(COLLECTIONS.sevaEvents, ["startAt", "desc"], 100)).rows;
+  const sum = (map) => Object.values(map || {}).reduce((total, n) => total + (Number(n) || 0), 0);
+  const line = (e) => {
+    const over = timestampMs(e.endAt) < Date.now();
+    return `<tr><td>${escapeHtml(e.title || e.id)}<br><span class="muted">${escapeHtml(e.category || "")} · ${escapeHtml(e.gurdwaraName || "")}</span></td><td>${formatDate(e.startAt)}</td><td>${sum(e.signupCounts)} of ${sum(e.shiftCapacities)}</td><td>${statusPill(e.status === "cancelled" ? "cancelled" : over ? "finished" : e.status)}</td>
+      <td><div class="action-row"><a class="soft-button" href="/app/#/group/${encodeURIComponent(e.id)}" target="_blank" rel="noopener">Volunteers</a>${e.status === "published" && !over ? `<button class="danger-button" type="button" data-cancel-event="${escapeAttr(e.id)}">Cancel</button>` : ""}</div></td></tr>`;
+  };
+  setContent(`<section class="panel"><div class="panel-head"><h2>Group Seva</h2><a class="soft-button" href="/app/#/group/new" target="_blank" rel="noopener">New Group Seva</a></div>
+    ${rows.length ? `<div class="table-wrap always"><table><thead><tr><th>Event</th><th>Starts</th><th>Places taken</th><th>Status</th><th></th></tr></thead><tbody>${rows.map(line).join("")}</tbody></table></div>` : `<div class="empty">No Group Seva yet.</div>`}</section>`);
+  el.content.querySelectorAll("[data-cancel-event]").forEach((b) => b.addEventListener("click", () => {
+    const e = rows.find((x) => x.id === b.dataset.cancelEvent);
+    askConfirm(`Cancel "${e.title}"? Volunteers will see it as cancelled. This can't be undone.`, "Cancel event", "danger-button", async () => {
+      await updateDoc(doc(db, COLLECTIONS.sevaEvents, e.id), { status: "cancelled", cancelledAt: serverTimestamp() });
+      await writeAudit("group_seva_cancelled", "sevaEvent", e.id, `Group Seva cancelled: ${e.title}`);
+    }, "Group Seva cancelled.");
+  }));
+}
+
+async function renderAffiliations() {
+  const [snap, gurdwaras] = await Promise.all([
+    getDocs(query(collection(db, COLLECTIONS.users), where("organisationStatus", "==", "pending"))),
+    safeGet(COLLECTIONS.gurdwaras, ["name", "asc"], 300)
+  ]);
+  const names = new Map(gurdwaras.rows.map((g) => [g.id, g.name]));
+  const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  const place = (u) => names.get(u.organisationId) || u.organisationName || u.gurdwaraName || u.affiliation || "Not recorded";
+  setContent(`<section class="panel"><div class="panel-head"><h2>Members asking to be linked to a Gurdwara</h2><span class="muted">${rows.length} waiting</span></div>
+    ${rows.length ? rows.map((u) => `<article class="approval-card"><div class="approval-person">${avatar(u)}<div><strong>${escapeHtml(displayName(u))}</strong><span class="muted">${escapeHtml(place(u))} · ${escapeHtml(areaOf(u))}</span></div></div><div class="action-row"><button class="success-button" type="button" data-affiliate="approved" data-id="${escapeAttr(u.id)}">Approve</button><button class="warning-button" type="button" data-affiliate="rejected" data-id="${escapeAttr(u.id)}">Reject</button></div></article>`).join("") : `<div class="empty">Nobody is waiting.</div>`}</section>`);
+  el.content.querySelectorAll("[data-affiliate]").forEach((b) => b.addEventListener("click", () => {
+    const u = rows.find((x) => x.id === b.dataset.id), yes = b.dataset.affiliate === "approved";
+    askConfirm(`${yes ? "Link" : "Don't link"} ${displayName(u)} ${yes ? "to" : "with"} ${place(u)}?`, yes ? "Approve" : "Reject", yes ? "success-button" : "warning-button", async () => {
+      const now = serverTimestamp(), me = state.user.uid;
+      await updateDoc(doc(db, COLLECTIONS.users, u.id), {
+        organisationStatus: b.dataset.affiliate,
+        organisationApprovedBy: yes ? me : null, organisationApprovedAt: yes ? now : null,
+        organisationRejectedBy: yes ? null : me, organisationRejectedAt: yes ? null : now
+      });
+      await writeAudit(`affiliation_${b.dataset.affiliate}`, "user", u.id, `Gurdwara affiliation ${b.dataset.affiliate}`);
+    }, yes ? "Affiliation approved." : "Affiliation rejected.");
+  }));
+}
+
 async function renderChats() {
   const rows = (await safeGet(COLLECTIONS.chats, ["updatedAt", "desc"], 150)).rows;
   const enrichedRows = await enrichSupportChats(rows);
@@ -440,10 +660,24 @@ async function renderChats() {
 }
 
 async function renderReports() {
-  const rows = (await safeGet(COLLECTIONS.reports, ["createdAt", "desc"], 150)).rows;
+  const [main, older, alertSnap] = await Promise.all([
+    safeGet(COLLECTIONS.reports, ["createdAt", "desc"], 150),
+    safeGet("user_reports", ["createdAt", "desc"], 150),
+    getDocs(query(collection(db, COLLECTIONS.safetyAlerts), where("status", "==", "open")))
+  ]);
+  // Member reports from the app live in user_reports, with the reporter under another name.
+  const rows = [...main.rows, ...older.rows.map((r) => ({ ...r, reporterId: r.reporterId || r.reportedBy, collectionName: "user_reports" }))]
+    .sort((a, b) => timestampMs(b.createdAt || b.timestamp) - timestampMs(a.createdAt || a.timestamp));
+  const alerts = await Promise.all(alertSnap.docs.map(async (d) => ({ id: d.id, ...d.data(), member: await memberById(d.data().userId) })));
+  alerts.sort((a, b) => timestampMs(b.createdAt) - timestampMs(a.createdAt));
   const tab = state.filters.reports || "all";
   const filtered = tab === "all" ? rows : rows.filter((row) => statusGroup(row.status) === tab || String(row.status || "").toLowerCase() === tab);
   setContent(`
+    ${alerts.length ? `<section class="panel alert-panel"><div class="panel-head"><h2>Members asking for help now</h2><span class="status red">${alerts.length}</span></div>
+      ${alerts.map((a) => `<article class="approval-card"><h3>${escapeHtml(a.member ? displayName(a.member) : "Member")}</h3><p class="muted">${formatDate(a.createdAt)}${a.requestId ? ` · Request ${escapeHtml(a.requestId)}` : ""}</p>${a.note ? `<p>${escapeHtml(a.note)}</p>` : ""}
+        <div class="action-row">${a.member ? `<button class="soft-button" type="button" data-member="${escapeAttr(a.member.id)}">Profile and phone</button>` : ""}${Number.isFinite(a.latitude) && Number.isFinite(a.longitude) ? `<span class="muted">Location: ${a.latitude.toFixed(5)}, ${a.longitude.toFixed(5)}</span>` : ""}</div>
+        <div class="field"><label for="note-${escapeAttr(a.id)}">What happened</label><textarea id="note-${escapeAttr(a.id)}" maxlength="500"></textarea></div>
+        <button class="success-button" type="button" data-resolve-alert="${escapeAttr(a.id)}">Mark as resolved</button></article>`).join("")}</section>` : ""}
     ${tabbar("reports", ["open", "under review", "resolved", "dismissed", "all"], tab)}
     <section class="panel">
       <div class="panel-head"><h2>Reports & Safety</h2><span class="muted">${filtered.length} shown</span></div>
@@ -452,6 +686,15 @@ async function renderReports() {
     </section>
   `);
   bindTabs("reports");
+  el.content.querySelectorAll("[data-member]").forEach((b) => b.addEventListener("click", async () => openDetail("user", await memberById(b.dataset.member))));
+  el.content.querySelectorAll("[data-resolve-alert]").forEach((b) => b.addEventListener("click", () => {
+    const note = document.getElementById(`note-${b.dataset.resolveAlert}`).value.trim();
+    if (!note) { showToast("Write what happened first.", "error"); return; }
+    askConfirm("Mark this call for help as resolved?", "Mark as resolved", "success-button", async () => {
+      await updateDoc(doc(db, COLLECTIONS.safetyAlerts, b.dataset.resolveAlert), { status: "resolved", resolvedAt: serverTimestamp(), resolvedBy: state.user.uid, resolutionNote: note });
+      await writeAudit("safety_alert_resolved", "safety_alert", b.dataset.resolveAlert, "Safety alert resolved");
+    }, "Safety alert resolved.");
+  }));
   bindRecordClicks(rows, "report");
 }
 
@@ -501,7 +744,7 @@ async function renderCommunityQuestions() {
   const rows = (await safeGet(COLLECTIONS.communityQuestions, ["createdAt", "desc"], 150)).rows;
   setContent(`
     <section class="panel">
-      <div class="panel-head"><h2>Community Q&A</h2><span class="muted">Read-only until schema-backed moderation is confirmed</span></div>
+      <div class="panel-head"><h2>Community Q&A</h2><span class="muted">Open a question to answer or hide it</span></div>
       ${genericTable(rows, ["Question", "Submitter", "Status", "Response"], qaCells)}
       ${cards(rows, qaCard)}
     </section>
@@ -541,9 +784,9 @@ async function renderCommunity() {
   const pending = posts.filter((p) => p.status === "pending");
   const reports = (reportsSnap?.docs || []).map((d) => ({ id: d.id, ...d.data() })).filter((r) => ["open", "under review"].includes(r.status || "open"));
   const room = state.communityRoom || "main";
-  const table = (rows) => `<div class="table-wrap"><table><tbody>${rows}</tbody></table></div>`;
-  const postRow = (p) => `<tr><td>${escapeHtml(p.title)}<br><span class="muted">${escapeHtml(p.kind)} · ${escapeHtml(p.scope === "area" ? p.locationName : "All")}${p.official ? " · SayVah update" : ""}${p.groupName ? ` · ${escapeHtml(p.groupName)}` : ""}</span></td><td>${escapeHtml(p.authorName || p.authorId)}</td><td>${statusPill(p.status)}</td><td>${formatDate(p.createdAt)}</td>
-    <td><div class="action-row">${p.status !== "published" ? `<button class="soft-button" data-post-status="published" data-id="${escapeAttr(p.id)}">Publish</button>` : ""}${p.status !== "hidden" ? `<button class="soft-button" data-post-status="hidden" data-id="${escapeAttr(p.id)}">Hide</button>` : ""}<a class="soft-button" href="/community/#post/${encodeURIComponent(p.id)}" target="_blank" rel="noopener">View</a></div></td></tr>`;
+  const table = (rows) => `<div class="table-wrap always"><table><tbody>${rows}</tbody></table></div>`;
+  const postRow = (p) => `<tr><td>${escapeHtml(p.title)}<br><span class="muted">${escapeHtml(p.kind)}${p.category ? ` · ${escapeHtml(p.category)}` : ""} · ${escapeHtml(p.scope === "area" ? p.locationName : "All")}${p.official ? " · SayVah update" : ""}${p.groupName ? ` · ${escapeHtml(p.groupName)}` : ""}</span></td><td>${escapeHtml(p.authorName || p.authorId)}</td><td>${statusPill(p.status)}</td><td>${formatDate(p.createdAt)}</td>
+    <td><div class="action-row">${p.status !== "published" ? `<button class="soft-button" data-post-status="published" data-id="${escapeAttr(p.id)}">Publish</button>` : ""}${p.status !== "hidden" ? `<button class="soft-button" data-post-status="hidden" data-id="${escapeAttr(p.id)}">Hide</button>` : ""}<a class="soft-button" href="/app/#/post/${encodeURIComponent(p.id)}" target="_blank" rel="noopener">View</a></div></td></tr>`;
   setContent(`
     <section class="panel">
       <div class="panel-head"><h2>Feature switches</h2><span class="muted">platform_config/community, used by the app and website</span></div>
@@ -585,15 +828,15 @@ async function renderCommunity() {
     </section>
   `);
   const refresh = () => { state.cache.clear(); renderCommunity(); };
-  const run = async (fn) => { try { await fn(); refresh(); } catch (error) { alert(error?.code || error?.message || "Action failed"); } };
+  const run = async (fn, action, type, id) => { try { await fn(); await writeAudit(action, type, id, action.replaceAll("_", " ")); refresh(); } catch (error) { alert(error?.code || error?.message || "Action failed"); } };
   const bindRemove = (scope) => scope.querySelectorAll("[data-remove-path]").forEach((b) => b.addEventListener("click", () => {
     const path = b.dataset.removePath;
     if (!COMMUNITY_PATH.test(path) || !confirm(`Permanently delete ${path}?`)) return;
-    run(() => deleteDoc(doc(db, path)));
+    run(() => deleteDoc(doc(db, path)), "community_content_deleted", "community", path);
   }));
-  el.content.querySelectorAll("[data-flag]").forEach((box) => box.addEventListener("change", () => run(() => setDoc(doc(db, "platform_config", "community"), { [box.dataset.flag]: box.checked, updatedAt: serverTimestamp() }, { merge: true }))));
-  el.content.querySelectorAll("[data-post-status]").forEach((b) => b.addEventListener("click", () => run(() => updateDoc(doc(db, "communityPosts", b.dataset.id), { status: b.dataset.postStatus, updatedAt: serverTimestamp() }))));
-  el.content.querySelectorAll("[data-offer-status]").forEach((b) => b.addEventListener("click", () => run(() => updateDoc(doc(db, "sevaOffers", b.dataset.id), { status: b.dataset.offerStatus, updatedAt: serverTimestamp() }))));
+  el.content.querySelectorAll("[data-flag]").forEach((box) => box.addEventListener("change", () => run(() => setDoc(doc(db, "platform_config", "community"), { [box.dataset.flag]: box.checked, updatedAt: serverTimestamp() }, { merge: true }), box.checked ? "community_feature_on" : "community_feature_off", "platform_config", box.dataset.flag)));
+  el.content.querySelectorAll("[data-post-status]").forEach((b) => b.addEventListener("click", () => run(() => updateDoc(doc(db, "communityPosts", b.dataset.id), { status: b.dataset.postStatus, updatedAt: serverTimestamp() }), `community_post_${b.dataset.postStatus}`, "communityPost", b.dataset.id)));
+  el.content.querySelectorAll("[data-offer-status]").forEach((b) => b.addEventListener("click", () => run(() => updateDoc(doc(db, "sevaOffers", b.dataset.id), { status: b.dataset.offerStatus, updatedAt: serverTimestamp() }), `seva_offer_${b.dataset.offerStatus}`, "sevaOffer", b.dataset.id)));
   bindRemove(el.content);
   document.getElementById("announce-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -602,7 +845,7 @@ async function renderCommunity() {
       kind: "post", title: String(f.get("title")).trim(), body: String(f.get("body") || "").trim(), scope: "all",
       authorId: state.user.uid, authorName: "SayVah team", status: "published", official: true,
       commentCount: 0, interestCount: 0, createdAt: serverTimestamp()
-    }));
+    }), "sayvah_update_published", "communityPost", "new");
   });
   document.getElementById("resource-form").addEventListener("submit", (e) => {
     e.preventDefault();
@@ -610,14 +853,14 @@ async function renderCommunity() {
     run(() => addDoc(collection(db, "communityResources"), {
       name: String(f.get("name")).trim(), type: f.get("type"), url: String(f.get("url") || "").trim(),
       area: String(f.get("area") || "").trim(), description: String(f.get("description") || "").trim(), updatedAt: serverTimestamp()
-    }));
+    }), "community_resource_added", "communityResource", "new");
   });
   const saveGroup = (name, description) => setDoc(doc(db, "communityGroups", groupId(name)), { name, description, updatedAt: serverTimestamp() }, { merge: true });
-  document.getElementById("starter-groups")?.addEventListener("click", () => run(() => Promise.all(STARTER_GROUPS.map(([n, d]) => saveGroup(n, d)))));
+  document.getElementById("starter-groups")?.addEventListener("click", () => run(() => Promise.all(STARTER_GROUPS.map(([n, d]) => saveGroup(n, d))), "starter_groups_added", "communityGroup", "starter"));
   document.getElementById("group-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
-    run(() => saveGroup(String(f.get("name")).trim(), String(f.get("description") || "").trim()));
+    run(() => saveGroup(String(f.get("name")).trim(), String(f.get("description") || "").trim()), "community_group_saved", "communityGroup", groupId(String(f.get("name")).trim()));
   });
   document.getElementById("room-select").addEventListener("change", (e) => { state.communityRoom = e.target.value; renderCommunity(); });
   const msgs = await getDocs(query(collection(db, `communityRooms/${room}/messages`), orderBy("createdAt", "desc"), limit(50))).catch(() => null);
@@ -708,6 +951,7 @@ function showDenied(message = "") {
   showAuthMessage(message, "error");
 }
 function showAdmin() {
+  startWaitingListeners();
   setAdminView("admin");
   el.signedInAs.textContent = `Signed in as ${displayName(state.adminProfile) || state.user.email}`;
   console.info("ADMIN VIEW STATE", {
@@ -823,7 +1067,7 @@ function chatCells(c) {
 function reportCells(r) { return `<td>${escapeHtml(r.reason || r.type || r.id)}<br><span class="muted">${escapeHtml(r.description || "")}</span></td><td>${escapeHtml(nameOrId(r.reporterName || r.reporterId))}</td><td>${escapeHtml(nameOrId(r.reportedUserName || r.reportedUserId || r.userId))}</td><td>${statusPill(r.status)}</td><td>${formatDate(r.createdAt || r.timestamp)}</td>`; }
 function orgCells(o) { return `<td>${escapeHtml(o.name || o.title || o.id)}</td><td>${escapeHtml(areaOf(o) || o.location || "")}</td><td>${statusPill(o.active === false ? "inactive" : (o.status || "active"))}</td><td>${escapeHtml(list(o.admins || o.adminIds || o.managedBy))}</td><td>${formatDate(o.updatedAt || o.createdAt)}</td>`; }
 function signupCells(s) { return `<td>${escapeHtml(s.name || "Not provided")}</td><td><a href="mailto:${escapeAttr(s.email || "")}">${escapeHtml(s.email || "")}</a><br><button class="soft-button" type="button" data-copy-email="${escapeAttr(s.email || "")}">Copy email</button></td><td>${escapeHtml(s.area || "")}</td><td>${escapeHtml(s.interest || "")}</td><td>${statusPill(s.notificationEmailStatus || (s.notificationEmailSent ? "sent" : "pending"))}<br><span class="muted">${formatDate(s.notificationEmailSentAt)}</span></td>`; }
-function qaCells(q) { return `<td>${escapeHtml(q.question || q.title || q.id)}</td><td>${escapeHtml(nameOrId(q.submitterName || q.userId || q.uid))}</td><td>${statusPill(q.status || (q.approved ? "approved" : "pending"))}</td><td>${escapeHtml(q.answer || q.response || "")}</td>`; }
+function qaCells(q) { return `<td>${escapeHtml(q.question || q.title || q.id)}</td><td>${escapeHtml(nameOrId(q.askedByName || q.submitterName || q.askedBy || q.userId))}</td><td>${statusPill(q.status || (q.approved ? "approved" : "pending"))}</td><td>${escapeHtml(q.answer || q.response || "")}</td>`; }
 function requestCard(r) { return `<article class="record-card" data-record-id="${escapeAttr(r.id)}"><h3>${escapeHtml(requestTitle(r))}</h3><dl><div><dt>ID</dt><dd>${escapeHtml(r.id)}</dd></div><div><dt>Requester</dt><dd>${escapeHtml(requesterLabel(r))}</dd></div><div><dt>Area</dt><dd>${escapeHtml(areaOf(r))}</dd></div><div><dt>Status</dt><dd>${escapeHtml(r.status || "unknown")}</dd></div><div><dt>Created</dt><dd>${formatDate(r.createdAt)}</dd></div></dl><div class="action-row"><button class="soft-button" type="button" data-record-id="${escapeAttr(r.id)}">Manage</button></div></article>`; }
 function userCard(u) { return `<article class="record-card" data-record-id="${escapeAttr(u.id)}"><div class="person-card-head">${avatar(u)}<div><h3>${escapeHtml(displayName(u))}</h3><p class="muted">${escapeHtml(u.email || "No email")}</p></div></div><div class="status-stack">${statusPill(verificationState(u))}${visibilityPill(u)}${banPill(u)}</div><dl><div><dt>UID</dt><dd>${escapeHtml(u.id)}</dd></div><div><dt>Role</dt><dd>${escapeHtml(roleLabel(u))}</dd></div><div><dt>Area</dt><dd>${escapeHtml(areaOf(u))}</dd></div><div><dt>Approved</dt><dd>${u.isApproved === true ? "Yes" : u.isApproved === false ? "No" : "Not recorded"}</dd></div></dl></article>`; }
 function verificationCard(u) { return `<article class="record-card verification-card" data-record-id="${escapeAttr(u.id)}"><div class="verification-summary">${avatar(u)}<div><h3>${escapeHtml(displayName(u))}</h3><p>${escapeHtml(roleLabel(u))}</p><p>${escapeHtml(areaOf(u))}</p><p>${escapeHtml(u.email || "No email")}</p><p>UID: ${escapeHtml(u.id)}</p><p>Submitted: ${formatDate(u.verificationRequestedAt)}</p></div><div class="status-stack">${statusPill(verificationLabel(u))}${visibilityPill(u)}${banPill(u)}</div></div></article>`; }
@@ -837,7 +1081,7 @@ function chatCard(c) {
 function reportCard(r) { return recordCard(r, r.reason || r.type || r.id, { Reporter: nameOrId(r.reporterName || r.reporterId), Reported: nameOrId(r.reportedUserName || r.reportedUserId || r.userId), Status: r.status || "unknown", Date: formatDate(r.createdAt || r.timestamp) }); }
 function orgCard(o) { return recordCard(o, o.name || o.title || o.id, { Area: areaOf(o) || o.location || "", Status: o.active === false ? "inactive" : (o.status || "active"), Admins: list(o.admins || o.adminIds || o.managedBy) }); }
 function signupCard(s) { return `<article class="record-card" data-record-id="${escapeAttr(s.id)}"><h3>${escapeHtml(s.name || "Signup")}</h3><dl><div><dt>Email</dt><dd><a href="mailto:${escapeAttr(s.email || "")}">${escapeHtml(s.email || "")}</a></dd></div><div><dt>Area</dt><dd>${escapeHtml(s.area || "")}</dd></div><div><dt>Interest</dt><dd>${escapeHtml(s.interest || "")}</dd></div><div><dt>Notification</dt><dd>${escapeHtml(s.notificationEmailStatus || (s.notificationEmailSent ? "sent" : "pending"))}</dd></div></dl><div class="action-row"><button class="soft-button" type="button" data-copy-email="${escapeAttr(s.email || "")}">Copy email</button></div></article>`; }
-function qaCard(q) { return recordCard(q, q.question || q.title || q.id, { Submitter: nameOrId(q.submitterName || q.userId || q.uid), Status: q.status || (q.approved ? "approved" : "pending"), Response: q.answer || q.response || "" }); }
+function qaCard(q) { return recordCard(q, q.question || q.title || q.id, { Submitter: nameOrId(q.askedByName || q.submitterName || q.askedBy || q.userId), Status: q.status || (q.approved ? "approved" : "pending"), Response: q.answer || q.response || "" }); }
 function recordCard(row, title, fields) {
   return `<article class="record-card" data-record-id="${escapeAttr(row.id)}"><h3>${escapeHtml(title)}</h3><dl>${Object.entries(fields).map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v || "Not recorded")}</dd></div>`).join("")}</dl></article>`;
 }
@@ -865,6 +1109,7 @@ async function loadReviewPhone(row) {
 function closeModal() { el.detailModal.hidden = true; }
 function actionButtons(type, row) {
   if (type === "area") return `<div class="panel"><h2>Admin actions</h2><div class="action-row"><button class="warning-button" data-action="toggle-area">${row.active === false ? "Activate area" : "Deactivate area"}</button></div></div>`;
+  if (type === "gurdwara") return `<div class="panel"><h2>Admin actions</h2><div class="action-row"><button class="warning-button" data-action="toggle-gurdwara">${(row.isActive ?? row.active) === false ? "Show this Gurdwara" : "Hide this Gurdwara"}</button></div></div>`;
   if (type === "user") {
     const verified = verificationState(row) === "verified";
     return `${verificationDecisionPanel(row, verified)}${userDangerZone(row)}`;
@@ -872,7 +1117,7 @@ function actionButtons(type, row) {
   if (type === "request") return requestActions(row);
   if (type === "report") return `<div class="panel"><h2>Admin actions</h2><div class="action-row"><button class="soft-button" data-action="resolve-report">Resolve report</button><button class="soft-button" data-action="dismiss-report">Dismiss report</button></div><p class="muted action-note">Permanent report deletion is unavailable because reports are safety and moderation records.</p></div>`;
   if (type === "signup") return `<div class="panel danger-zone"><h2>Delete launch signup</h2><p class="muted">This removes this standalone website launch signup record.</p><div class="action-row"><button class="danger-button" data-action="delete-launch-signup">Delete Signup</button></div></div>`;
-  if (type === "question") return `<div class="panel danger-zone"><h2>Delete community question</h2><p class="muted">This removes this standalone community question record.</p><div class="action-row"><button class="danger-button" data-action="delete-community-question">Delete Question</button></div></div>`;
+  if (type === "question") return `<div class="panel"><h2>Answer</h2><div id="action-message" class="form-message" aria-live="polite"></div><div class="field"><label for="question-answer">Your answer, shown publicly with the question</label><textarea id="question-answer" maxlength="2000">${escapeHtml(row.answer || "")}</textarea></div><div class="action-row"><button class="success-button" data-action="answer-question">Publish answer</button>${row.status === "hidden" ? "" : `<button class="warning-button" data-action="hide-question">Hide question</button>`}</div></div>`+`<div class="panel danger-zone"><h2>Delete community question</h2><p class="muted">This removes this standalone community question record.</p><div class="action-row"><button class="danger-button" data-action="delete-community-question">Delete Question</button></div></div>`;
   return `<div class="panel"><h2>Admin actions</h2><p class="muted">No safe write actions are enabled for this record until the production app schema is confirmed.</p></div>`;
 }
 function userDangerZone(row) {
@@ -904,8 +1149,15 @@ function confirmAction(action, type, row, field = "") {
     showActionMessage("Ring the member and tick the phone confirmation before approving.");
     return;
   }
+  if (action === "answer-question" && !document.getElementById("question-answer")?.value.trim()) {
+    showActionMessage("Write an answer first.");
+    return;
+  }
   const labels = {
     "toggle-area": row.active === false ? "activate this area" : "deactivate this area",
+    "toggle-gurdwara": (row.isActive ?? row.active) === false ? "show this Gurdwara" : "hide this Gurdwara",
+    "answer-question": "publish this answer",
+    "hide-question": "hide this question",
     "approve-verification": "approve this SayVah account",
     "deny-verification": "request changes for this SayVah account",
     "toggle-hidden": isHidden(row) ? "unhide this user" : "hide this user",
@@ -1001,7 +1253,8 @@ async function runPermanentUserDeletion(row) {
   el.confirmSubmit.disabled = true;
   el.confirmSubmit.textContent = "Deleting...";
   try {
-    await deleteUserPermanently({ uid: row.id, confirmation: "DELETE", secondConfirmation: true, allowAdminDeletion: row.role === "admin" });
+    await adminDeleteUser({ uid: row.id });
+    await writeAudit("user_permanently_deleted", "user", row.id, "User permanently deleted.").catch((error) => console.error("Audit log write failed", error));
     state.cache.clear();
     closeConfirm();
     closeModal();
@@ -1025,9 +1278,13 @@ function deletionErrorMessage(error) {
 }
 async function runAction(action, type, row, field = "") {
   const reviewMessage = document.getElementById("review-message")?.value?.trim() || "";
-  const refs = { user: COLLECTIONS.users, request: COLLECTIONS.requests, area: COLLECTIONS.locations, report: COLLECTIONS.reports, signup: COLLECTIONS.launchSignups, question: COLLECTIONS.communityQuestions };
+  const answerText = document.getElementById("question-answer")?.value?.trim() || "";
+  const refs = { user: COLLECTIONS.users, request: COLLECTIONS.requests, area: COLLECTIONS.locations, gurdwara: COLLECTIONS.gurdwaras, report: COLLECTIONS.reports, signup: COLLECTIONS.launchSignups, question: COLLECTIONS.communityQuestions };
   const updates = {
     "toggle-area": { active: row.active === false },
+    "toggle-gurdwara": { isActive: (row.isActive ?? row.active) === false, active: (row.isActive ?? row.active) === false, updatedAt: serverTimestamp() },
+    "answer-question": { answer: answerText, answeredBy: state.user.uid, answeredByName: displayName(state.adminProfile), answeredAt: serverTimestamp(), status: "answered", isPublic: true, updatedAt: serverTimestamp() },
+    "hide-question": { isPublic: false, status: "hidden", updatedAt: serverTimestamp() },
     "approve-verification": { isVerified: true, verificationStatus: "verified", verificationReviewedAt: serverTimestamp(), verificationReviewedBy: state.user.uid, verificationReviewMessage: null, verifiedAt: serverTimestamp(), verifiedBy: state.user.uid, phoneConfirmedAt: serverTimestamp(), phoneConfirmedBy: state.user.uid, updatedAt: serverTimestamp() },
     "deny-verification": { isVerified: false, verificationStatus: "changes_requested", verificationReviewMessage: reviewMessage, verificationReviewedAt: serverTimestamp(), verificationReviewedBy: state.user.uid },
     "revoke-verification": { isVerified: false, verificationStatus: "changes_requested", verificationReviewMessage: reviewMessage, verificationReviewedAt: serverTimestamp(), verificationReviewedBy: state.user.uid },
@@ -1051,7 +1308,7 @@ async function runAction(action, type, row, field = "") {
         updatedAt: serverTimestamp()
       });
     } else {
-    const collectionName = refs[type];
+    const collectionName = row.collectionName || refs[type];
     if (action.startsWith("delete-")) {
       await deleteDoc(doc(db, collectionName, row.id));
     } else {
@@ -1092,7 +1349,7 @@ function showToast(message, tone = "success") {
   el.toastTimer = window.setTimeout(() => el.toast?.classList.remove("success", "error"), 2600);
 }
 function successMessage(action) {
-  return ({ "approve-verification": "Verification approved.", "deny-verification": "Changes requested.", "toggle-approved": "Community approval updated.", "save-profile": "Profile updated.", "verification-field-approved": "Profile requirement accepted.", "verification-field-changes": "Profile requirement marked needs fix.", "revoke-verification": "Verification revoked.", "close-request": "Seva request closed.", "toggle-hidden": "User visibility updated.", "toggle-banned": "User ban state updated.", "toggle-area": "Area status updated.", "resolve-report": "Report resolved.", "dismiss-report": "Report dismissed.", "delete-launch-signup": "Launch signup deleted.", "delete-community-question": "Community question deleted." })[action] || "Action completed.";
+  return ({ "approve-verification": "Verification approved.", "deny-verification": "Changes requested.", "toggle-approved": "Community approval updated.", "save-profile": "Profile updated.", "verification-field-approved": "Profile requirement accepted.", "verification-field-changes": "Profile requirement marked needs fix.", "revoke-verification": "Verification revoked.", "close-request": "Seva request closed.", "toggle-hidden": "User visibility updated.", "toggle-banned": "User ban state updated.", "toggle-area": "Area status updated.", "toggle-gurdwara": "Gurdwara updated.", "answer-question": "Answer published.", "hide-question": "Question hidden.", "resolve-report": "Report resolved.", "dismiss-report": "Report dismissed.", "delete-launch-signup": "Launch signup deleted.", "delete-community-question": "Community question deleted." })[action] || "Action completed.";
 }
 function failureMessage(action) {
   return ({ "approve-verification": "Approval failed.", "deny-verification": "Unable to request changes.", "delete-launch-signup": "Unable to delete launch signup.", "delete-community-question": "Unable to delete community question." })[action] || "Unable to complete action.";
@@ -1173,7 +1430,8 @@ function bindCopyEmail() {
   }));
 }
 function auditName(action, row) {
-  const map = { "approve-verification": "verification_approved", "deny-verification": "verification_changes_requested", "revoke-verification": "verification_revoked", "verification-field-approved": "verification_field_approved", "verification-field-changes": "verification_field_changes_requested", "toggle-approved": row.isApproved === true ? "user_unapproved" : "user_approved", "save-profile": "user_profile_updated", "close-request": "request_closed", "resolve-report": "report_resolved", "dismiss-report": "report_dismissed", "delete-launch-signup": "launch_signup_deleted", "delete-community-question": "community_question_deleted" };
+  const map = { "approve-verification": "verification_approved", "deny-verification": "verification_changes_requested", "revoke-verification": "verification_revoked", "verification-field-approved": "verification_field_approved", "verification-field-changes": "verification_field_changes_requested", "toggle-approved": row.isApproved === true ? "user_unapproved" : "user_approved", "save-profile": "user_profile_updated", "close-request": "request_closed", "resolve-report": "report_resolved", "dismiss-report": "report_dismissed", "delete-launch-signup": "launch_signup_deleted", "delete-community-question": "community_question_deleted", "answer-question": "community_question_answered", "hide-question": "community_question_hidden" };
+  if (action === "toggle-gurdwara") return (row.isActive ?? row.active) === false ? "gurdwara_shown" : "gurdwara_hidden";
   if (action === "toggle-area") return row.active === false ? "area_activated" : "area_deactivated";
   if (action === "toggle-hidden") return isHidden(row) ? "user_unhidden" : "user_hidden";
   if (action === "toggle-banned") return isBanned(row) ? "user_unbanned" : "user_banned";
