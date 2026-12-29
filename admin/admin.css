@@ -595,3 +595,13 @@ td, dd { overflow-wrap: anywhere; }
 .stack-form { display: grid; gap: 10px; max-width: 640px; margin-bottom: 14px; }
 .stack-form input, .stack-form select, .stack-form textarea { min-height: 40px; padding: 9px 12px; border-radius: 10px; border: 1px solid var(--border); background: #081522; color: #e7eef5; font: inherit; }
 .stack-form button { justify-self: start; }
+
+/* Approvals, affiliations and safety alerts */
+.approval-card { padding: 18px 0; border-top: 1px solid rgba(255,255,255,.1); display: grid; gap: 10px; }
+.approval-card h3, .approval-card p { margin: 0; }
+.approval-people { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.approval-person { display: flex; align-items: center; gap: 12px; }
+.approval-person > div { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.alert-panel { border-color: rgba(248,113,113,.6); }
+/* Tables without a card version stay visible on phones. */
+.table-wrap.always table { display: table; }
