@@ -120,7 +120,7 @@ if (communityLatest) {
         .slice(0, 3);
       communityLatest.innerHTML = posts.length
         ? posts.map((post) => `
-            <a href="/community/#post/${encodeURIComponent(post.id)}">
+            <a href="/app/#/post/${encodeURIComponent(post.id)}">
               <small>${escapeHtml(post.official === true ? "SayVah update" : KIND_LABELS[post.kind] || "Post")}</small>
               <b>${escapeHtml(post.title)}</b>
               <span>${escapeHtml(post.scope === "area" ? post.locationName : "All of SayVah")}</span>

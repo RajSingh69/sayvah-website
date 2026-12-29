@@ -477,3 +477,51 @@ b, strong { color: var(--text); font-weight: 700; }
   .clauses li { grid-template-columns: 44px minmax(0, 1fr); }
   .rules li { grid-template-columns: 42px minmax(0, 1fr); gap: 10px; padding: 14px; }
 }
+
+/* Homepage. Each kind of Seva keeps the colour it has in the app. */
+.t-teal { --tone: #2dd4bf; } .t-orange { --tone: #fb923c; } .t-green { --tone: #4ade80; } .t-pink { --tone: #f472b6; } .t-gold { --tone: #f2c94c; } .t-violet { --tone: #a78bfa; }
+.front-title { color: var(--text); margin-bottom: 0.25em; }
+.front-sub { font-size: clamp(1.3rem, 2.2vw, 1.7rem); font-weight: 700; color: var(--gold); margin-bottom: 0.8em; }
+.front .store-row { align-items: stretch; margin: 28px 0 18px; }
+.front .shot { box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45); }
+.acts { list-style: none; margin: 0; padding: 0; display: grid; gap: clamp(12px, 1.6vw, 20px); }
+.acts li { color: var(--tone); font-size: clamp(1.3rem, 2.3vw, 1.85rem); font-weight: 700; line-height: 1.2; letter-spacing: -0.015em; text-wrap: balance; }
+.ways-grid { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: clamp(28px, 6vw, 88px); align-items: center; }
+.ways-shot { margin: 0; }
+.ways-shot img { width: min(380px, 100%); margin-inline: auto; border-radius: 22px; border: 1px solid var(--border); }
+.way { display: grid; grid-template-columns: 56px minmax(0, 1fr); column-gap: 20px; padding: 26px 0; border-top: 1px solid var(--border); text-decoration: none; }
+.way:first-child { border-top: 0; }
+.way:hover { color: inherit; }
+.way:hover h3 { color: var(--tone); }
+.way-ic { grid-row: span 2; display: grid; place-items: center; width: 56px; height: 56px; border-radius: 50%; font-size: 1.4rem; color: var(--tone); background: color-mix(in srgb, var(--tone) 18%, transparent); }
+.way h3 { font-size: 1.4rem; margin-bottom: 6px; transition: color 0.2s; }
+.way p { margin: 0; }
+.family { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 4fr); gap: 32px; align-items: center; margin-top: clamp(40px, 6vw, 72px); padding-inline: clamp(24px, 5vw, 64px); background: #fff6ea; color: #4a1808; border-radius: 24px; text-decoration: none; overflow: hidden; }
+.family:hover { color: #4a1808; }
+.family > div { padding-block: 40px; }
+.family h3 { color: #4a1808; font-size: clamp(1.7rem, 3vw, 2.4rem); margin-bottom: 10px; }
+.family p { color: #7a3418; font-size: 1.1rem; max-width: 38ch; }
+.family-go { display: inline-flex; align-items: center; gap: 8px; font-weight: 700; color: #a83d08; }
+.family img { width: min(260px, 100%); height: 330px; object-fit: cover; object-position: top; justify-self: end; align-self: end; border-radius: 22px 22px 0 0; border: 1px solid #f3d3ac; border-bottom: 0; }
+.sangat-list { list-style: none; margin: 0; padding: 0; }
+.sangat-list a { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 4px 24px; align-items: baseline; padding: 20px 0; border-top: 1px solid var(--border); text-decoration: none; }
+.sangat-list li:last-child a { border-bottom: 1px solid var(--border); }
+.sangat-list b { font-size: clamp(1.25rem, 2vw, 1.6rem); transition: color 0.2s; }
+.sangat-list a:hover b { color: var(--gold); }
+.sangat-list span { color: var(--text-2); }
+.levels { list-style: none; margin: 0 0 56px; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(20px, 3vw, 40px); }
+.levels h3 { font-size: 1.35rem; color: var(--gold); margin-bottom: 8px; }
+.levels p { margin: 0; }
+.sub-head { font-size: clamp(1.4rem, 2.2vw, 1.8rem); margin-bottom: 8px; }
+@media (max-width: 900px) {
+  .ways-grid, .levels { grid-template-columns: minmax(0, 1fr); }
+  .ways { order: -1; }
+}
+@media (max-width: 600px) {
+  .family { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .family > div { padding-block: 32px 24px; }
+  .family img { justify-self: center; height: 260px; }
+  .sangat-list a { grid-template-columns: minmax(0, 1fr); }
+  .front .store-row .btn { width: 100%; }
+}
+@media (min-width: 1081px) { .main-nav { flex-wrap: nowrap; gap: 4px 18px; } .main-nav a { white-space: nowrap; font-size: 0.92rem; } }
